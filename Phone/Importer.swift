@@ -1,0 +1,250 @@
+import Foundation
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
+import CoreFoundation
+import CoreGraphics
+import ImageIO
+import ZIPFoundation
+
+enum TXTEncoding: String, CaseIterable, Identifiable {
+    case automatic = "自动识别", utf8 = "UTF-8", utf16LE = "UTF-16 LE", utf16BE = "UTF-16 BE"
+    case gb18030 = "GB18030 / GBK / GB2312", big5 = "Big5", shiftJIS = "Shift-JIS", eucJP = "EUC-JP", eucKR = "EUC-KR"
+    case windows1252 = "Windows-1252", latin1 = "ISO-8859-1"
+    var id: String { rawValue }
+    private func cf(_ encoding: CFStringEncodings) -> String.Encoding {
+        String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(encoding.rawValue)))
+    }
+    var encoding: String.Encoding? {
+        switch self {
+        case .automatic: return nil
+        case .utf8: return .utf8
+        case .utf16LE: return .utf16LittleEndian
+        case .utf16BE: return .utf16BigEndian
+        case .gb18030: return cf(.GB_18030_2000)
+        case .big5: return cf(.big5)
+        case .shiftJIS: return .shiftJIS
+        case .eucJP: return .japaneseEUC
+        case .eucKR: return cf(.EUC_KR)
+        case .windows1252: return .windowsCP1252
+        case .latin1: return .isoLatin1
+        }
+    }
+    func decode(_ data: Data) -> String? {
+        if let encoding { return String(data: data, encoding: encoding) }
+        if data.starts(with: [0xFF,0xFE]) || data.starts(with: [0xFE,0xFF]) { return String(data: data, encoding: .utf16) }
+        if let utf8 = String(data: data, encoding: .utf8), !utf8.contains("\0") { return utf8 }
+        let sample = Array(data.prefix(2048))
+        if sample.count >= 4 {
+            let odds = sample.enumerated().filter { $0.offset % 2 == 1 && $0.element == 0 }.count
+            let evens = sample.enumerated().filter { $0.offset % 2 == 0 && $0.element == 0 }.count
+            if odds > sample.count/5 { return String(data: data, encoding: .utf16LittleEndian) }
+            if evens > sample.count/5 { return String(data: data, encoding: .utf16BigEndian) }
+        }
+        // For legacy CJK encodings, exact detection is ambiguous: GB18030 is the Chinese default;
+        // users may choose the original encoding explicitly when importing.
+        for choice in [TXTEncoding.gb18030,.big5,.shiftJIS,.eucJP,.eucKR,.windows1252,.latin1] {
+            if let e = choice.encoding, let text = String(data: data, encoding: e) { return text }
+        }
+        return nil
+    }
+}
+
+enum BookImporter {
+    static func load(_ url: URL, txtEncoding: TXTEncoding = .automatic) throws -> Book {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let fileSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard fileSize <= BookFiles.maxInputBytes else { throw ReaderError.tooLarge }
+        let name = url.deletingPathExtension().lastPathComponent
+        switch url.pathExtension.lowercased() {
+        case "txt": return try fromTXT(Data(contentsOf: url), title: name, encoding: txtEncoding)
+        case "epub": return try fromEPUB(url, fallbackTitle: name)
+        case "pdf":
+            let data = try Data(contentsOf: url)
+            guard let provider = CGDataProvider(data: data as CFData),
+                  let doc = CGPDFDocument(provider), !doc.isEncrypted || doc.isUnlocked, doc.numberOfPages > 0 else { throw ReaderError.damagedPDF }
+            return try Book(title: name, format: .pdf, pdf: data, pdfPageCount: doc.numberOfPages).validated()
+        default: throw ReaderError.unsupported
+        }
+    }
+
+    static func fromTXT(_ data: Data, title: String, encoding: TXTEncoding = .automatic) throws -> Book {
+        guard let raw = encoding.decode(data) else { throw ReaderError.badEncoding }
+        let clean = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+        guard !clean.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ReaderError.empty }
+        // Recognize commonplace Chinese and English chapter headings; chunk oversized blocks.
+        let regex = try NSRegularExpression(pattern: #"^\s*(第[〇零一二三四五六七八九十百千万两0-9]+[章节卷回部篇]\s*.{0,60}|Chapter\s+[0-9IVXLCDM]+\b.{0,60})\s*$"#, options: [.caseInsensitive])
+        var chapters: [BookChapter] = [], titleLine = "", body = ""
+        func flush() {
+            guard !body.isEmpty else { return }
+            let blocks = split(body, maxCharacters: 16000).map(BookBlock.prose)
+            chapters.append(.init(title: titleLine, blocks: blocks))
+            body = ""
+        }
+        for line in clean.components(separatedBy: "\n") {
+            if regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil {
+                flush(); titleLine = line.trimmingCharacters(in: .whitespaces); body = line + "\n"
+            } else { body += line + "\n" }
+        }
+        flush()
+        return try Book(title: title, chapters: chapters).validated()
+    }
+
+    static func fromEPUB(_ url: URL, fallbackTitle: String) throws -> Book {
+        let archive = try Archive(url: url, accessMode: .read)
+        var total = 0
+        func read(_ path: String, max: Int = 12*1024*1024) throws -> Data {
+            guard let entry = archive[path], entry.type == .file else { throw ReaderError.damagedEPUB }
+            guard entry.uncompressedSize <= UInt64(max), Int(entry.uncompressedSize) <= BookFiles.maxInputBytes - total else { throw ReaderError.tooLarge }
+            var data = Data()
+            let crc = try archive.extract(entry) { chunk in
+                guard chunk.count <= max - data.count else { throw ReaderError.tooLarge }; data.append(chunk)
+            }
+            guard crc == entry.checksum else { throw ReaderError.damagedEPUB }
+            total += data.count
+            return data
+        }
+        let container = ContainerParser()
+        try parse(try read("META-INF/container.xml", max: 1024*1024), delegate: container)
+        guard let packagePath = container.path else { throw ReaderError.damagedEPUB }
+        let package = PackageParser()
+        try parse(try read(packagePath), delegate: package)
+        let root = (packagePath as NSString).deletingLastPathComponent
+        var chapters: [BookChapter] = []
+        var assets: [String: Data] = [:]
+        for id in package.spine.prefix(20000) {
+            guard let item = package.items[id], item.media.contains("html"),
+                  let path = safePath(root: root, href: item.href) else { continue }
+            let chapter = XHTMLText()
+            try parse(sanitizeEntities(try read(path)), delegate: chapter)
+            chapter.flush()
+            let chapterRoot = (path as NSString).deletingLastPathComponent
+            var blocks: [BookBlock] = []
+            for part in chapter.parts {
+                if case .text(let text) = part {
+                    blocks += split(text, maxCharacters: 16000).filter { !$0.isEmpty }.map(BookBlock.prose)
+                } else if case .image(let href, let alt) = part {
+                    if let asset = safePath(root: chapterRoot, href: href), archive[asset] != nil {
+                        if assets[asset] == nil {
+                            let image = try read(asset)
+                            // Only embedded raster images are decoded; never fetch remote resources.
+                            if let src = CGImageSourceCreateWithData(image as CFData, nil), CGImageSourceGetCount(src) > 0 {
+                                assets[asset] = image
+                            }
+                        }
+                        if assets[asset] != nil { blocks.append(.image(asset, alt: alt)) }
+                        else { blocks.append(.prose("[不支持的插图格式：" + alt + "]")) }
+                    } else { blocks.append(.prose("[图片未内嵌：" + alt + "]")) }
+                }
+            }
+            if !blocks.isEmpty { chapters.append(.init(title: chapter.heading.trimmingCharacters(in: .whitespacesAndNewlines), blocks: blocks)) }
+        }
+        let title = package.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !chapters.isEmpty else { throw ReaderError.empty }
+        return try Book(title: title.isEmpty ? fallbackTitle : title, author: package.author.trimmingCharacters(in: .whitespacesAndNewlines), format: .epub, chapters: chapters, assets: assets).validated()
+    }
+
+    static func split(_ text: String, maxCharacters: Int) -> [String] {
+        var parts: [String] = []; var start = text.startIndex
+        while start < text.endIndex {
+            let end = text.index(start, offsetBy: maxCharacters, limitedBy: text.endIndex) ?? text.endIndex
+            parts.append(String(text[start..<end])); start = end
+        }
+        return parts
+    }
+
+    static func safePath(root: String, href: String) -> String? {
+        let raw = href.components(separatedBy: "#").first ?? ""
+        guard let decoded = raw.removingPercentEncoding, !decoded.hasPrefix("/"), !decoded.contains(":"), !decoded.contains("\\"), !decoded.isEmpty else { return nil }
+        var path = root.split(separator: "/").map(String.init)
+        for component in decoded.split(separator: "/") {
+            if component == "." { continue }
+            if component == ".." { guard !path.isEmpty else { return nil }; path.removeLast() }
+            else { path.append(String(component)) }
+        }
+        return path.joined(separator: "/")
+    }
+
+    private static func parse(_ data: Data, delegate: XMLParserDelegate) throws {
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate; parser.shouldProcessNamespaces = true; parser.shouldResolveExternalEntities = false
+        guard parser.parse() else { throw ReaderError.damagedEPUB }
+    }
+    private static func sanitizeEntities(_ data: Data) -> Data {
+        guard var xml = String(data: data, encoding: .utf8) else { return data }
+        for (name, code) in ["nbsp":160,"mdash":8212,"ndash":8211,"hellip":8230,"ldquo":8220,"rdquo":8221,"lsquo":8216,"rsquo":8217,"copy":169,"reg":174,"middot":183,"ensp":8194,"emsp":8195,"bull":8226] {
+            xml = xml.replacingOccurrences(of: "&" + name + ";", with: "&#" + String(code) + ";")
+        }
+        return Data(xml.utf8)
+    }
+}
+
+private final class ContainerParser: NSObject, XMLParserDelegate {
+    var path: String?
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName: String?, attributes attributeDict: [String:String]) {
+        if elementName.lowercased() == "rootfile", path == nil { path = attributeDict["full-path"] }
+    }
+}
+
+private final class PackageParser: NSObject, XMLParserDelegate {
+    var title = "", author = ""
+    var items: [String:(href: String, media: String)] = [:]
+    var spine: [String] = []
+    private var capture: String?; private var buffer = ""
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String:String]) {
+        switch name.lowercased() {
+        case "item": if let id = a["id"], let href = a["href"] { items[id] = (href, a["media-type"] ?? "") }
+        case "itemref": if let id = a["idref"], a["linear"] != "no" { spine.append(id) }
+        case "title", "creator": if capture == nil { capture = name.lowercased(); buffer = "" }
+        default: break
+        }
+    }
+    func parser(_ parser: XMLParser, foundCharacters string: String) { if capture != nil { buffer += string } }
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+        guard capture == name.lowercased() else { return }
+        if capture == "title" && title.isEmpty { title = buffer }
+        if capture == "creator" && author.isEmpty { author = buffer }
+        capture = nil
+    }
+}
+
+private final class XHTMLText: NSObject, XMLParserDelegate {
+    enum Part { case text(String), image(String, String) }
+    var parts: [Part] = []; var output = "", heading = ""
+    private var inBody = false, ignoreDepth = 0, headingDepth = 0
+    private let omitted: Set<String> = ["script","style","nav"]
+    private let blocks: Set<String> = ["p","div","section","article","li","blockquote","br","h1","h2","h3","h4","h5","h6","tr","pre","hr"]
+    func flush() {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { parts.append(.text(trimmed)) }
+        output = ""
+    }
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes: [String:String]) {
+        let n = name.lowercased()
+        if n == "body" { inBody = true }
+        if ignoreDepth > 0 || omitted.contains(n) { ignoreDepth += 1; return }
+        guard inBody else { return }
+        if ["h1","h2","h3"].contains(n), heading.isEmpty { headingDepth = 1 }
+        if blocks.contains(n) && !output.hasSuffix("\n") && !output.isEmpty { output += "\n" }
+        if n == "img" || n == "image" {
+            if let src = attributes["src"] ?? attributes["href"] ?? attributes["xlink:href"] {
+                flush(); parts.append(.image(src,attributes["alt"] ?? ""))
+            }
+        }
+    }
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        guard inBody && ignoreDepth == 0 else { return }
+        let cleaned = string.replacingOccurrences(of: "[\\t\\r\\n ]+", with: " ", options: .regularExpression)
+        if !(cleaned == " " && (output.isEmpty || output.hasSuffix("\n") || output.hasSuffix(" "))) { output += cleaned }
+        if headingDepth > 0 { heading += cleaned }
+    }
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+        let n = name.lowercased()
+        if ignoreDepth > 0 { ignoreDepth -= 1; return }
+        if blocks.contains(n) && !output.hasSuffix("\n") { output += "\n" }
+        if ["h1","h2","h3"].contains(n) { headingDepth = 0 }
+        if n == "body" { inBody = false }
+    }
+}

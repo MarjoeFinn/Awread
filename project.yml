@@ -1,0 +1,72 @@
+name: WristReader
+options:
+  bundleIdPrefix: com.marjoe
+  deploymentTarget:
+    iOS: "18.0"
+    watchOS: "11.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.20
+targets:
+  WristReader:
+    type: application
+    platform: iOS
+    sources: [Shared, Phone]
+    dependencies:
+      - package: ZIPFoundation
+      - target: WristReaderWatch
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.marjoe.wristreader
+        PRODUCT_NAME: WristReader
+        INFOPLIST_KEY_CFBundleDisplayName: 腕阅
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        GENERATE_INFOPLIST_FILE: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+  WristReaderWatch:
+    type: application
+    platform: watchOS
+    sources: [Shared, Watch]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.marjoe.wristreader.watchkitapp
+        PRODUCT_NAME: WristReaderWatch
+        INFOPLIST_KEY_CFBundleDisplayName: 腕阅
+        INFOPLIST_KEY_WKApplication: YES
+        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: com.marjoe.wristreader
+        INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp: YES
+        GENERATE_INFOPLIST_FILE: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "4"
+  WristReaderTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: WristReader
+      - package: ZIPFoundation
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.marjoe.wristreader.tests
+schemes:
+  WristReader:
+    build:
+      targets:
+        WristReader: all
+    test:
+      targets: [WristReaderTests]
+  WristReaderWatch:
+    build:
+      targets:
+        WristReaderWatch: all

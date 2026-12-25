@@ -1,0 +1,11 @@
+.DS_Store
+*.xcodeproj/
+*.xcuserdata/
+Build/
+WatchBuild/
+TestBuild/
+*.log
+*.ipa
+
+__pycache__/
+*.pyc

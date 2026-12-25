@@ -1,0 +1,47 @@
+name: Build WristReader (unsigned)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate native Xcode project
+        run: |
+          xcodebuild -version
+          xcodegen generate
+          python3 scripts/fix_embed.py
+          xcodebuild -list -project WristReader.xcodeproj
+      - name: Build iOS app + watchOS companion for devices
+        run: |
+          set -o pipefail
+          xcodebuild -project WristReader.xcodeproj -scheme WristReader -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$PWD/Build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
+          python3 scripts/package.py
+      - name: Build independent watch target
+        run: |
+          set -o pipefail
+          xcodebuild -project WristReader.xcodeproj -scheme WristReaderWatch -configuration Debug -destination 'generic/platform=watchOS' -derivedDataPath "$PWD/WatchBuild" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee watch-build.log
+      - name: Run importer tests on available iPhone simulator
+        run: |
+          set -o pipefail
+          SIM_ID=$(python3 scripts/select_simulator.py)
+          xcodebuild -project WristReader.xcodeproj -scheme WristReader -configuration Debug -destination "platform=iOS Simulator,id=$SIM_ID" -derivedDataPath "$PWD/TestBuild" CODE_SIGNING_ALLOWED=NO -parallel-testing-enabled NO test | tee test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: WristReader-unsigned-and-logs
+          path: |
+            WristReader-unsigned.ipa
+            build.log
+            watch-build.log
+            test.log
+            WristReader.xcodeproj
+          if-no-files-found: warn
