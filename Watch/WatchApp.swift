@@ -20,6 +20,7 @@ struct WatchHome: View {
     @State private var error: String?
 
     @State private var selected: BookSummary?
+    @State private var current: UUID?
 
     var body: some View {
         Group {
@@ -53,24 +54,7 @@ struct WatchHome: View {
                 } label: {
                     Label("全局设置",systemImage:"slider.horizontal.3")
                 }
-                Section("腕上书架") {
-                    if library.books.isEmpty {
-                        VStack(spacing:6) {
-                            Image(systemName:"books.vertical").font(.title2)
-                            Text("从 iPhone 导入书籍").font(.footnote)
-                            Text(link.state).font(.caption2).foregroundStyle(.secondary)
-                        }.frame(maxWidth:.infinity).padding(.vertical,12)
-                    }
-                    ForEach(library.books) { book in
-                        Button { open(book) } label: {
-                            VStack(alignment:.leading,spacing:2) {
-                                Text(book.title).lineLimit(2)
-                                Text(book.format.rawValue.uppercased()).font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                        .swipeActions { Button(role:.destructive) { library.remove(book) } label: { Label("删除",systemImage:"trash") } }
-                    }
-                }
+                ShelfBrowser(library:library,link:link,current:$current,open:open,send:nil)
             }.navigationTitle("腕阅")
             .onChange(of:link.error) { _,value in if let value { error = value; link.error = nil } }
             .onChange(of:library.error) { _,value in if let value { error = value; library.error = nil } }

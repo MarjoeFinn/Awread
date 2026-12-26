@@ -7,6 +7,7 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var state = "正在连接"
     @Published private(set) var transferring = 0
     @Published var error: String?
+    @Published private(set) var shelf = ShelfIndex.load()
     @Published private(set) var receivedRevision = 0
     @Published private(set) var settings = ReaderSettings.load() {
         didSet {
@@ -37,6 +38,31 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
         session?.delegate = self
         session?.activate()
         if session == nil { state = "设备不支持 WatchConnectivity" }
+    }
+
+    func updateShelf(_ value: ShelfIndex, publish: Bool = true) {
+        guard shelf != value else { return }
+        do {
+            try value.persist()
+            shelf = value
+            if publish { sendShelf() }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    // Use immutable snapshots, independently of books and the 40 KB wallpaper.
+    func sendShelf() {
+        guard !shelf.folders.isEmpty || !shelf.locations.isEmpty,
+              let session, session.activationState == .activated else { return }
+        #if os(iOS)
+        guard session.isPaired && session.isWatchAppInstalled else { return }
+        #endif
+        do {
+            let dir = URL.applicationSupportDirectory.appendingPathComponent("ShelfOutbox",isDirectory:true)
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+            let url = dir.appendingPathComponent(UUID().uuidString+".json")
+            try JSONEncoder().encode(shelf).write(to:url,options:.atomic)
+            session.transferFile(url,metadata:["shelfIndex":1])
+        } catch { self.error = error.localizedDescription }
     }
 
     func send(_ book: BookSummary) throws {
@@ -120,22 +146,39 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
         if let error { DispatchQueue.main.async { self.error = error.localizedDescription } }
         if activationState == .activated {
             readSettings(session.receivedApplicationContext,onActivation:true)
+            DispatchQueue.main.async { self.sendShelf() }
         }
     }
 
     #if os(iOS)
     func sessionDidBecomeInactive(_ session: WCSession) { updateState(session) }
     func sessionDidDeactivate(_ session: WCSession) { session.activate() }
-    func sessionWatchStateDidChange(_ session: WCSession) { updateState(session) }
+    func sessionWatchStateDidChange(_ session: WCSession) {
+        updateState(session)
+        DispatchQueue.main.async { self.sendShelf(); self.publishSettings() }
+    }
     #endif
 
     func session(_ session: WCSession, didFinish fileTransfer: WCSessionFileTransfer, error: Error?) {
         updateState(session)
+        if fileTransfer.file.metadata?["shelfIndex"] != nil,
+           fileTransfer.file.fileURL.deletingLastPathComponent().lastPathComponent == "ShelfOutbox" {
+            try? FileManager.default.removeItem(at:fileTransfer.file.fileURL)
+        }
         if let error { DispatchQueue.main.async { self.error = error.localizedDescription } }
     }
 
     func session(_ session: WCSession, didReceive file: WCSessionFile) {
         do {
+            if file.metadata?["shelfIndex"] != nil {
+                let incoming = try JSONDecoder().decode(ShelfIndex.self,from:Data(contentsOf:file.fileURL))
+                DispatchQueue.main.async {
+                    var merged = self.shelf
+                    merged.merge(incoming)
+                    self.updateShelf(merged,publish:false)
+                }
+                return
+            }
             try BookFiles.receive(file.fileURL)
             DispatchQueue.main.async { self.receivedRevision += 1 }
         } catch {

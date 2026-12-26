@@ -68,8 +68,26 @@ final class ReadingSession: ObservableObject {
 
     private func consumeScroll() {
         while pendingScroll != 0, let current = page {
-            let y = scrollY + pendingScroll
             let h = height(current)
+            if pendingScroll > 0 {
+                // Never expose a blank screen while waiting for the next slice.
+                // Stop with the final line above the bottom curve, keeping the
+                // preceding short chapters visible instead of snapping to the last.
+                var tail = current
+                var available = h - scrollY
+                let required = min(h-scrollY,pendingScroll) + viewport - 12
+                while available < required {
+                    guard let key = tail.next else {
+                        pendingScroll = min(pendingScroll,max(0,available-viewport+12))
+                        break
+                    }
+                    guard let next = cache[key] else { if active == nil { schedule(key) }; return }
+                    available += height(next)
+                    tail = next
+                }
+                if pendingScroll <= 0 { return }
+            }
+            let y = scrollY + pendingScroll
             if y >= h {
                 guard let key = current.next else { pendingScroll = 0; scrollY = max(0,h-viewport+12); return }
                 guard let next = cache[key] else { if active == nil { schedule(key) }; return }

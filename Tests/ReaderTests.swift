@@ -609,3 +609,105 @@ final class ReaderTests: XCTestCase {
         }
     }
 }
+
+extension ReaderTests {
+    @MainActor
+    func testFlowCrossesChaptersAndReverses() async throws {
+        let chapters = (0..<40).map { BookChapter(title:String($0),text:"短文") }
+        let book = Book(title:"连续滚动",chapters:chapters)
+        let session = ReadingSession(book:book)
+        defer {
+            session.stop()
+            UserDefaults.standard.removeObject(forKey:"reading.position." + book.id.uuidString)
+        }
+        session.layout(size:CGSize(width:175,height:180),style:ReaderSettings(),scale:2,original:false,rounded:true,continuous:true)
+        for _ in 0..<500 {
+            if session.visiblePages().count >= 4 { break }
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        let rows = session.visiblePages()
+        XCTAssertGreaterThanOrEqual(rows.count,4)
+        let distance = rows.prefix(3).reduce(CGFloat(0)) { $0 + $1.height } + 7
+        session.scroll(by:distance)
+        for _ in 0..<500 {
+            if session.page?.position.chapter == 3 && session.scrollY == 7 { break }
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        XCTAssertEqual(session.page?.position.chapter,3)
+        XCTAssertEqual(session.scrollY,7,accuracy:0.01)
+        let frames = session.visiblePages()
+        for (a,b) in zip(frames,frames.dropFirst()) {
+            XCTAssertEqual(a.y+a.height,b.y,accuracy:0.01)
+            XCTAssertEqual(a.page.position.chapter+1,b.page.position.chapter)
+        }
+        session.scroll(by:-distance)
+        for _ in 0..<500 {
+            if session.page?.position.chapter == 0 { break }
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        XCTAssertEqual(session.page?.position.chapter,0)
+        XCTAssertEqual(session.scrollY,0,accuracy:0.01)
+    }
+
+    func testFolderSyncPreservesBooks() throws {
+        var phone = ShelfIndex()
+        let first = try XCTUnwrap(phone.ensure(["分类"],under:nil))
+        let second = try XCTUnwrap(phone.ensure(["科幻"],under:first))
+        let book = UUID(), another = UUID()
+        phone.place(book,in:second)
+        var watch = try JSONDecoder().decode(ShelfIndex.self,from:JSONEncoder().encode(phone))
+        XCTAssertEqual(watch.folder(of:book),second)
+        XCTAssertEqual(watch.parent(second),first)
+        XCTAssertTrue(watch.rename(second,to:"小说"))
+        phone.place(another,in:first)
+        watch.merge(phone)
+        phone.merge(watch)
+        XCTAssertEqual(phone,watch)
+        XCTAssertEqual(phone.name(second),"小说")
+        phone.dissolve(first)
+        watch.merge(phone)
+        XCTAssertNil(watch.parent(second))
+        XCTAssertNil(watch.folder(of:another))
+        XCTAssertEqual(watch.folder(of:book),second)
+        XCTAssertEqual(watch.locations.count,2)
+    }
+
+    func testNestedDirectoryZipAndRAR() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        let folder = root.appendingPathComponent("书架/地质/矿物",isDirectory:true)
+        var batch = BookBatch(encoding:.automatic)
+        defer {
+            for (summary,_) in batch.imported { try? BookFiles.delete(summary.id) }
+            try? fm.removeItem(at:root)
+        }
+        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        try Data("测试文本".utf8).write(to:folder.appendingPathComponent("story.txt"))
+        let zipURL = root.appendingPathComponent("书单.zip")
+        do {
+            let archive = try Archive(url:zipURL,accessMode:.create)
+            let data = Data("系列丛书".utf8)
+            for path in ["小说/A/story.txt","小说/B/story.txt","__MACOSX/book.txt"] {
+                try archive.addEntry(with:path,type:.file,uncompressedSize:Int64(data.count),compressionMethod:.deflate) { position,size in
+                    data.subdata(in:Int(position)..<Int(position)+size)
+                }
+            }
+        }
+        let rarURL = root.appendingPathComponent("合集.rar")
+        // RAR4 stored entry containing our short plain text fixture.
+        let data = try XCTUnwrap(Data(base64Encoded:"UmFyIRoHAM+QcwAADQAAAAAAAABMwXQAgDYAGQAAABkAAAAD8MUtygAAAAAUMBYApIEAAE5vdmVscy9TcGFjZS9zdG9yeS50eHRjaGFwdGVyIG9uZQpIZWxsbyByZWFkZXIuxD17AEAHAA=="))
+        try data.write(to:rarURL)
+        batch.load([root.appendingPathComponent("书架"),zipURL,rarURL])
+        XCTAssertTrue(batch.failures.isEmpty,batch.failures.joined(separator:","))
+        XCTAssertEqual(batch.imported.count,4)
+        XCTAssertEqual(Set(batch.imported.map { $0.1 }),Set([["书架","地质","矿物"],["书单","小说","A"],["书单","小说","B"],["合集","Novels","Space"]]))
+        XCTAssertEqual(Set(batch.imported.map { $0.0.id }).count,4)
+        let summary = try XCTUnwrap(batch.imported.last?.0)
+        XCTAssertEqual(summary.title,"story")
+        let book = try BookFiles.read(BookFiles.url(summary.id))
+        XCTAssertTrue(book.chapters[0].plainText.contains("Hello reader."))
+        XCTAssertNil(BookBatch.components("../bad.txt"))
+        XCTAssertNil(BookBatch.components("/etc/bad.txt"))
+        XCTAssertNil(BookBatch.components("A\\..\\bad.txt"))
+    }
+}
