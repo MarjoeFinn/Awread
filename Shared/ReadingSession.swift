@@ -37,6 +37,12 @@ final class ReadingSession: ObservableObject {
         pump()
     }
 
+    func preview(_ direction: Int) -> ReaderPage? {
+        guard !stopped, demand == nil, let current = page,
+              let target = direction > 0 ? current.next : current.previous else { return nil }
+        return cache[target]
+    }
+
     func turn(_ direction: Int) {
         guard !stopped, page != nil else { return }
         // Preserve input arriving while a cold page is being prepared.
@@ -220,5 +226,47 @@ struct ReaderPanel {
         zooming = false
         blocksInput = false
         revision += 1
+    }
+}
+
+enum TouchMode: String, CaseIterable, Identifiable, Codable {
+    case instant = "无动画", scroll = "纵向滚动", curl = "仿真卷页", cover = "覆盖", slide = "左右滑动"
+    var id: Self { self }
+    var duration: Double {
+        switch self {
+        case .instant: return 0
+        case .curl: return 0.29
+        case .cover, .slide: return 0.19
+        case .scroll: return 0.22
+        }
+    }
+
+    func movement(_ delta: CGSize, in area: CGSize) -> CGFloat? {
+        if self == .scroll {
+            guard abs(delta.height) > abs(delta.width) else { return nil }
+            return -delta.height / max(1,area.height)
+        }
+        guard abs(delta.width) > abs(delta.height) else { return nil }
+        return -delta.width / max(1,area.width)
+    }
+
+    func commits(_ distance: CGFloat, projected: CGFloat) -> Bool {
+        if self == .instant { return abs(distance) > 0.10 }
+        if self == .scroll { return abs(distance) >= 1 }
+        return abs(distance) >= 0.30 || (abs(distance) >= 0.07 && projected * (distance < 0 ? -1 : 1) >= 0.42)
+    }
+}
+
+struct PageFold {
+    let middle: CGFloat
+    let tilt: CGFloat
+    let band: CGFloat
+
+    init(width: CGFloat, progress: CGFloat, fromBottom: Bool) {
+        let t = min(1,max(0,progress))
+        let bend = CGFloat(sin(Double.pi * Double(t)))
+        middle = width * (1-t)
+        tilt = (fromBottom ? -1 : 1) * width * 0.12 * bend
+        band = min(36,width*0.2) * bend
     }
 }

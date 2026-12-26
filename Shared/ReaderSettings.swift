@@ -122,6 +122,12 @@ struct ReaderSettings: Codable, Equatable {
     var alignment: ReaderAlignment = .left
     var theme: ReaderTheme = .black
     var doubleTap = true
+    private var touch: TouchMode?
+    private var touchEdited: Double?
+    var touchMode: TouchMode {
+        get { touch ?? .instant }
+        set { touch = newValue }
+    }
     private var gesture: PinchMode?
     private var indent: FirstLine?
     private var flow: ParagraphFlow?
@@ -172,6 +178,7 @@ struct ReaderSettings: Codable, Equatable {
 
     // Each shared control merges independently after offline changes.
     mutating func markEdits(from old: Self, at time: Double = Date().timeIntervalSince1970) {
+        touchEdited = touchMode != old.touchMode ? time : old.touchEdited
         gestureEdited = pinchMode != old.pinchMode ? time : old.gestureEdited
         indentEdited = firstLine != old.firstLine ? time : old.indentEdited
         flowEdited = paragraphFlow != old.paragraphFlow ? time : old.flowEdited
@@ -182,6 +189,10 @@ struct ReaderSettings: Codable, Equatable {
     }
 
     mutating func mergeNewerControls(from other: Self) {
+        if (other.touchEdited ?? 0) > (touchEdited ?? 0) {
+            touch = other.touch
+            touchEdited = other.touchEdited
+        }
         if (other.scriptEdited ?? 0) > (scriptEdited ?? 0) {
             script = other.script
             scriptEdited = other.scriptEdited
@@ -215,6 +226,8 @@ struct ReaderSettings: Codable, Equatable {
 
     var layoutStyle: Self {
         var copy = self
+        copy.touch = nil
+        copy.touchEdited = nil
         copy.gesture = nil
         copy.gestureEdited = nil
         copy.indentEdited = nil

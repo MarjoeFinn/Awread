@@ -122,6 +122,11 @@ struct PhoneHome: View {
                         Text("上下可分开调节，设为 0 可贴边显示。自动裁边模式会按可用高度重新分屏。").font(.footnote).foregroundStyle(.secondary)
                     }
                     Section("全局翻页设置") {
+                        Picker("触屏翻页",selection:config.touchMode) {
+                            ForEach(TouchMode.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        Text("滚动时上下拖动，松手停在当前位置。其他模式左右滑动。轻点左右区域也可翻页，表冠和捏合始终即时翻页。")
+                            .font(.footnote).foregroundStyle(.secondary)
                         Picker("捏合翻页",selection:config.pinchMode) {
                             ForEach(PinchMode.allCases) { Text($0.rawValue).tag($0) }
                         }

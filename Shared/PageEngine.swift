@@ -9,6 +9,19 @@ struct ReaderPage {
     let original: CGImage?
     let label: String
     let progress: String
+    var previousStride: CGFloat = 1
+    var nextStride: CGFloat = 1
+
+    func scrollStride(_ direction: Int) -> CGFloat {
+        direction > 0 ? nextStride : previousStride
+    }
+
+    static func stride(in slices: [CGRect], at index: Int, step: Int) -> CGFloat {
+        guard slices.indices.contains(index), slices.indices.contains(index+step) else { return 1 }
+        let current = slices[index], other = slices[index+step]
+        guard current.height == other.height, current.height > 0 else { return 1 }
+        return max(0.001,min(1,abs(other.minY-current.minY)/current.height))
+    }
 }
 
 /// A single serial renderer owns every Core Text and PDF object for one layout.
@@ -55,8 +68,13 @@ final class PageEngine {
             : (i+1 < book.pdfPageCount ? ReadingPosition(pdfPage:i+1,pdfSlice:0) : nil)
         let progress = "\(i+1)/\(book.pdfPageCount)" + (count > 1 ? " · \(n+1)/\(count)" : "")
         let image = item.flatMap { $0.full.cropping(to:$0.slices[n]) } ?? item?.full
-        return ReaderPage(position:ReadingPosition(pdfPage:i,pdfSlice:n), previous:previous, next:next,
+        var page = ReaderPage(position:ReadingPosition(pdfPage:i,pdfSlice:n), previous:previous, next:next,
                           image:image, original:item?.full, label:"PDF 第 \(i+1) 页", progress:progress)
+        if let item {
+            page.nextStride = ReaderPage.stride(in:item.slices,at:n,step:1)
+            page.previousStride = ReaderPage.stride(in:item.slices,at:n,step:-1)
+        }
+        return page
     }
 
     private func neighbor(_ p: ReadingPosition, step: Int) -> ReadingPosition? {
