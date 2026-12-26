@@ -338,9 +338,12 @@ struct BookBatch {
 
     private mutating func expand(_ url: URL, path: [String], depth: Int) throws {
         guard depth <= 3, path.count <= 64 else { throw BatchError.budget }
+        if url.pathExtension.lowercased() == "zip" {
+            try expandZip(url,path:path,depth:depth)
+            return
+        }
         guard let handle = archive_read_new() else { throw BatchError.archive }
         defer { archive_read_free(handle) }
-        archive_read_support_format_zip(handle)
         archive_read_support_format_rar(handle)
         archive_read_support_format_rar5(handle)
         archive_read_support_format_7zip(handle)
@@ -358,10 +361,20 @@ struct BookBatch {
             guard entries <= 20000 else { throw BatchError.budget }
             guard status == ARCHIVE_OK || status == ARCHIVE_WARN, let item = entry else { throw BatchError.archive }
             guard archive_entry_is_encrypted(item) == 0 else { throw BatchError.password }
-            guard let raw = archive_entry_pathname_utf8(item) ?? archive_entry_pathname(item) else { continue }
-            let bytes = Data(bytes:raw,count:strlen(raw))
-            guard let name = String(data:bytes,encoding:.utf8) ?? TXTEncoding.gb18030.decode(bytes),
-                  let parts = Self.components(name), let leaf = parts.last else { continue }
+            var name: String?
+            if let raw = archive_entry_pathname_utf8(item) ?? archive_entry_pathname(item) {
+                let bytes = Data(bytes:raw,count:strlen(raw))
+                name = String(data:bytes,encoding:.utf8) ?? TXTEncoding.gb18030.decode(bytes)
+            }
+            if name == nil, let wide = archive_entry_pathname_w(item) {
+                var units = [UInt32]()
+                while units.count < 65536 && wide[units.count] != 0 {
+                    units.append(UInt32(truncatingIfNeeded:wide[units.count]))
+                }
+                name = String(decoding:units,as:UTF32.self)
+            }
+            guard let name else { failures.append("无法读取压缩包内文件名"); continue }
+            guard let parts = Self.components(name), let leaf = parts.last else { continue }
             let kind = UInt32(archive_entry_filetype(item))
             guard path.count + parts.count <= 65 else { throw BatchError.budget }
             if kind == 0o040000 { directories.insert(path+parts); continue }
@@ -389,6 +402,51 @@ struct BookBatch {
             let parent = path + Array(parts.dropLast())
             let title = (leaf as NSString).deletingPathExtension
             do {
+                if nested { try expand(temp,path:parent+[title],depth:depth+1) }
+                else { try save(temp,path:parent,title:title) }
+            } catch BatchError.budget { throw BatchError.budget }
+            catch { failures.append(leaf+"："+error.localizedDescription) }
+        }
+    }
+
+    /// Read the original central-directory bytes rather than relying on the
+    /// C locale to convert UTF-8 paths. Older Chinese ZIPs often omit bit 11.
+    private mutating func expandZip(_ url: URL, path: [String], depth: Int) throws {
+        let archive = try Archive(url:url,accessMode:.read)
+        for entry in archive {
+            entries += 1
+            guard entries <= 20000 else { throw BatchError.budget }
+            var name = entry.path(using:.utf8)
+            if name.isEmpty, let gb = TXTEncoding.gb18030.encoding { name = entry.path(using:gb) }
+            if name.isEmpty { name = entry.path }
+            guard let parts = Self.components(name), let leaf = parts.last else { continue }
+            guard path.count + parts.count <= 65 else { throw BatchError.budget }
+            if entry.type == .directory { directories.insert(path+parts); continue }
+            guard entry.type == .file else { continue }
+            let ext = (leaf as NSString).pathExtension.lowercased()
+            let nested = Self.archives.contains(ext)
+            guard nested || Self.formats.contains(ext) else { continue }
+            let cap = nested ? 256*1024*1024 : BookFiles.maxInputBytes
+            guard entry.uncompressedSize <= UInt64(cap) else { failures.append(leaf+"：文件过大"); continue }
+            guard entry.uncompressedSize <= UInt64(remaining) else { throw BatchError.budget }
+            remaining -= Int(entry.uncompressedSize)
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+            defer { try? FileManager.default.removeItem(at:temp) }
+            do {
+                try Data().write(to:temp)
+                let file = try FileHandle(forWritingTo:temp)
+                do {
+                    defer { try? file.close() }
+                    var left = Int(entry.uncompressedSize)
+                    let crc = try archive.extract(entry) { chunk in
+                        guard chunk.count <= left else { throw BatchError.archive }
+                        left -= chunk.count
+                        try file.write(contentsOf:chunk)
+                    }
+                    guard left == 0, crc == entry.checksum else { throw BatchError.archive }
+                }
+                let parent = path + Array(parts.dropLast())
+                let title = (leaf as NSString).deletingPathExtension
                 if nested { try expand(temp,path:parent+[title],depth:depth+1) }
                 else { try save(temp,path:parent,title:title) }
             } catch BatchError.budget { throw BatchError.budget }
