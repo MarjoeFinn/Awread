@@ -113,6 +113,10 @@ struct ReaderView: View {
     @FocusState private var focused: Bool
     @State private var crown = 0.0
     @State private var crownGate = CrownPageGate()
+    @AppStorage("reader.crownSpeedOverride") private var crownOverride = ""
+    private var crownSpeed: CrownSpeed {
+        CrownSpeed(rawValue:crownOverride) ?? link.settings.pageTurnSpeed
+    }
     @State private var menu = false
     @State private var zoom = false
     @State private var leaving = false
@@ -152,7 +156,7 @@ struct ReaderView: View {
         let bottom: CGFloat = immersive ? 10 : max(12,ceil(size.height*0.065))
         let inset: CGFloat = book.format == .pdf ? 3 : (immersive ? 2 : 4)
         let area = CGSize(width:max(1,size.width-2*inset),height:max(1,size.height-top-bottom))
-        let spec = ReaderLayout(size:area,style:link.settings,scale:scale,original:book.format == .pdf && original)
+        let spec = ReaderLayout(size:area,style:link.settings.layoutStyle,scale:scale,original:book.format == .pdf && original)
         return ZStack(alignment:.top) {
             background
             pageImage(area)
@@ -252,7 +256,8 @@ struct ReaderView: View {
             crown = value
             let enabled = link.settings.crownPageTurn && focused && phase == .active
                 && !menu && !zoom && !leaving && session.page != nil
-            if let direction = crownGate.update(to:value,enabled:enabled) {
+            if let direction = crownGate.update(to:value,enabled:enabled,speed:crownSpeed),
+               session.readyForCrown {
                 turn(direction)
             }
         })
@@ -272,9 +277,12 @@ struct ReaderView: View {
             .focusable(true).focused($focused)
             .digitalCrownRotation(crownInput, onIdle: { crownGate.reset(at:crown) })
             .onAppear { crownGate.reset(at:crown); focused = true }
+            .onChange(of:crownSpeed) { _,_ in crownGate.reset(at:crown) }
             .onChange(of:focused) { _,_ in crownGate.reset(at:crown) }
             .sheet(isPresented:$menu,onDismiss:closeMenu) {
                 ReaderMenu(book:book,frame:session.page,original:$original,immersive:$immersive,
+                    crownOverride:$crownOverride,phoneSpeed:link.settings.pageTurnSpeed,
+                    crownEnabled:link.settings.crownPageTurn,
                     select:{ pendingJump = $0; menu = false },
                     close:{ menu = false },
                     showImage:{ openZoom = true; menu = false },
@@ -302,6 +310,10 @@ private struct ReaderMenu: View {
     let frame: ReaderPage?
     @Binding var original: Bool
     @Binding var immersive: Bool
+    @Binding var crownOverride: String
+    let phoneSpeed: CrownSpeed
+    let crownEnabled: Bool
+    @State private var choosingSpeed = false
     let select: (ReadingPosition) -> Void
     let close: () -> Void
     let showImage: () -> Void
@@ -315,6 +327,21 @@ private struct ReaderMenu: View {
                 Button(action:showImage) { Label("放大原图",systemImage:"plus.magnifyingglass") }
             }
             Button(action:close) { Text("继续阅读 " + (frame?.progress ?? "")) }
+            if crownEnabled {
+                Button { choosingSpeed.toggle() } label: {
+                    VStack(alignment:.leading) {
+                        Text("表冠翻页速度")
+                        Text(CrownSpeed(rawValue:crownOverride)?.rawValue ?? "跟随手机 · " + phoneSpeed.rawValue)
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                if choosingSpeed {
+                    Button("跟随手机") { crownOverride = ""; choosingSpeed = false }
+                    ForEach(CrownSpeed.allCases) { speed in
+                        Button(speed.rawValue) { crownOverride = speed.rawValue; choosingSpeed = false }
+                    }
+                }
+            }
             Toggle("沉浸阅读",isOn:$immersive)
             Text("隐藏工具栏后，点中央打开菜单，从左边缘向右滑回书架。")
                 .font(.caption2).foregroundStyle(.secondary)

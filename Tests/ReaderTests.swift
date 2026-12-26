@@ -205,4 +205,30 @@ final class ReaderTests: XCTestCase {
         gate.reset(at:25)
         XCTAssertEqual(gate.update(to:26,enabled:true),1)
     }
+
+    func testCrownSpeedLimitsAndIdle() {
+        for (mode,delay) in [(CrownSpeed.slow,0.8),(.medium,0.45),(.fast,0.25)] {
+            var gate = CrownPageGate()
+            XCTAssertEqual(gate.update(to:1,enabled:true,speed:mode,now:0),1)
+            XCTAssertNil(gate.update(to:100,enabled:true,speed:mode,now:delay-0.01))
+            XCTAssertNil(gate.update(to:100.1,enabled:true,speed:mode,now:delay))
+            XCTAssertEqual(gate.update(to:102,enabled:true,speed:mode,now:delay+0.01),1)
+            XCTAssertEqual(gate.update(to:99,enabled:true,speed:mode,now:delay*2+0.02),-1)
+            gate.reset(at:99)
+            XCTAssertEqual(gate.update(to:98,enabled:true,speed:mode,now:delay*2+0.03),-1)
+        }
+    }
+
+    func testCrownSpeedMigrationAndSync() throws {
+        var settings = ReaderSettings()
+        settings.fontSize = 21
+        let old = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(ReaderSettings.self,from:old)
+        XCTAssertEqual(decoded.pageTurnSpeed,.single)
+        settings.pageTurnSpeed = .medium
+        let copy = try JSONDecoder().decode(ReaderSettings.self,from:JSONEncoder().encode(settings))
+        XCTAssertEqual(copy.pageTurnSpeed,.medium)
+        XCTAssertEqual(copy.fontSize,21)
+        XCTAssertEqual(copy.layoutStyle,decoded.layoutStyle)
+    }
 }

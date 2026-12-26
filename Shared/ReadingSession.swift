@@ -44,6 +44,11 @@ final class ReadingSession: ObservableObject {
         pump()
     }
 
+    // Do not queue a stream of repeat events behind a slow PDF render.
+    var readyForCrown: Bool {
+        !stopped && page != nil && demand == nil && turns.isEmpty
+    }
+
     func jump(_ p: ReadingPosition) {
         turns.removeAll()
         demand = p
@@ -119,23 +124,36 @@ final class ReadingSession: ObservableObject {
 /// One physical rotation may deliver many values, including momentum and bounce.
 struct CrownPageGate {
     private var anchor = 0.0
-    private var consumed = false
+    private var lastTurn: TimeInterval?
+    private var blocked = false
 
     mutating func reset(at value: Double) {
         anchor = value
-        consumed = false
+        lastTurn = nil
+        blocked = false
     }
 
-    mutating func update(to value: Double, enabled: Bool) -> Int? {
-        guard value.isFinite else { return nil }
+    mutating func update(to value: Double, enabled: Bool, speed: CrownSpeed = .single,
+                         now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int? {
+        guard value.isFinite, now.isFinite else { return nil }
         guard enabled else {
             anchor = value
-            consumed = true
+            blocked = true
             return nil
         }
+        guard !blocked else { return nil }
+        if let lastTurn {
+            guard let interval = speed.repeatInterval else { return nil }
+            // Discard excess motion during the cooldown. Never replay it after release.
+            if now - lastTurn < interval {
+                anchor = value
+                return nil
+            }
+        }
         let delta = value - anchor
-        guard !consumed, abs(delta) >= 1 else { return nil }
-        consumed = true
+        guard abs(delta) >= 1 else { return nil }
+        lastTurn = now
+        anchor = value
         return delta > 0 ? 1 : -1
     }
 }

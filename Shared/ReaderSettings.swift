@@ -37,6 +37,23 @@ enum ReaderAlignment: String, CaseIterable, Codable, Identifiable {
     var id: String { rawValue }
 }
 
+enum CrownSpeed: String, CaseIterable, Codable, Identifiable {
+    case single = "一次一屏"
+    case slow = "慢速"
+    case medium = "中速"
+    case fast = "快速"
+    var id: String { rawValue }
+
+    var repeatInterval: TimeInterval? {
+        switch self {
+        case .single: return nil
+        case .slow: return 0.8
+        case .medium: return 0.45
+        case .fast: return 0.25
+        }
+    }
+}
+
 struct ReaderSettings: Codable, Equatable {
     var font: ReaderFont = .system
     var fontSize: Double = 17
@@ -50,6 +67,21 @@ struct ReaderSettings: Codable, Equatable {
     var doubleTap = true
     var crownPageTurn = true
     var showProgress = true
+    // A missing key in previously saved settings keeps the one-page default.
+    private var crownSpeed: CrownSpeed?
+    var pageTurnSpeed: CrownSpeed {
+        get { crownSpeed ?? .single }
+        set { crownSpeed = newValue }
+    }
+
+    var layoutStyle: Self {
+        var copy = self
+        copy.crownSpeed = nil
+        copy.crownPageTurn = true
+        copy.doubleTap = true
+        copy.showProgress = true
+        return copy
+    }
 
     static func load() -> Self {
         if let data = UserDefaults.standard.data(forKey: "reader.settings"), let settings = try? JSONDecoder().decode(Self.self, from: data) { return settings.clamped }

@@ -92,6 +92,13 @@ struct PhoneHome: View {
                     Section("手表操作") {
                         Toggle("双指互点 / 双捏合：下一页", isOn: $config.doubleTap)
                         Toggle("表冠翻页", isOn: $config.crownPageTurn)
+                        if config.crownPageTurn {
+                            Picker("表冠翻页速度", selection: $config.pageTurnSpeed) {
+                                ForEach(CrownSpeed.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            Text("一次一屏需停转后再翻。连续转动时，慢速、中速、快速的最短间隔分别为 0.8、0.45、0.25 秒。手表菜单里选「跟随手机」即可同步。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                         Toggle("显示顶部进度", isOn: $config.showProgress)
                         Button("立即同步设置") { link.updateSettings(config) }
                         Button("恢复默认") { config = ReaderSettings() }
