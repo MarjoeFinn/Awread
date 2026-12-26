@@ -1,10 +1,18 @@
-# 腕阅 0.3.4（构建号 10）
+# 腕阅 0.4.0（构建号 11）
 
 iPhone 导入 TXT、EPUB 和 PDF，通过 WatchConnectivity 传到 Apple Watch 后可离线阅读。系统最低版本为 iOS 18 和 watchOS 11。此包提供 Xcode 工程及源码，需要重新编译并签名。请保留已安装的旧应用和书籍原件，先尝试覆盖更新。
 
+## 0.4.0 使用说明
+
+- 选择「纵向滚动」，用手指拖动正文，松手后可惯性滑行。跨文字页和短章节时保留拖动距离，PDF 滚动切片去掉翻页重叠。
+- 手机和手表书架都可以新建文件夹，进入后继续新建即可分层。左滑书籍可移动，左滑文件夹可改名或移除。移除分类时，书和下级文件夹移到上一级。两端通过 WatchConnectivity 交换分类记录，移动已同步的书无需重发正文。
+- iPhone 先进入目标分类，再选「导入整个文件夹」或「导入书籍或压缩包」。目录和包名作为分类保留，逐本导入 TXT、EPUB 和 PDF，自动加入手表传输队列。未发送的书可单独重发。
+- 支持 ZIP、RAR、7z 和 TAR 系列。建议使用无密码、单卷压缩文件。忽略链接、隐藏目录和不安全路径。多层目录最多 64 级，包内再嵌套压缩包最多 3 层。每批最多检查 2 万项，压缩包提取累计上限 1 GiB。目录结构与受支持的书籍将被保留，其他文件不会加入书架。
+- iOS 解压组件与第三方许可见 Phone/ArchiveNotices.txt。
+
 ## 给负责签名的开发者
 
-1. 在装有 iOS 和 watchOS SDK 的 Mac 上打开包内的 `WristReader.xcodeproj`。首次打开需让 Swift Package Manager 下载 ZIPFoundation 0.9.20。工程已生成，可直接用 Xcode。
+1. 在装有 iOS 和 watchOS SDK 的 Mac 上打开包内的 `WristReader.xcodeproj`。首次打开需让 Swift Package Manager 下载 ZIPFoundation 0.9.20 和 libarchive-for-swift 1.0.0。工程已生成，可直接用 Xcode。
 2. 选择手机和手表两个 target，沿用上一次安装时的 Team 和实际签名使用的两个 Bundle ID，确认两端签名配置均覆盖相应设备。若上次重签改过标识，请同时更新下表三项。
 3. 选择 `WristReader` scheme 和通用 iOS 设备，执行 Product → Archive，在 Organizer 用原有分发方式导出。手表程序应位于 `WristReader.app/Watch/WristReaderWatch.app`。若沿用独立签名工具，可在项目目录运行 `bash build.command` 生成新的 `WristReader-unsigned.ipa`，再由签名工具依次签好内层手表应用和外层手机应用。只给旧包重签不会更新阅读器代码。
 
