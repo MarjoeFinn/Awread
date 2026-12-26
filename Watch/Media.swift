@@ -43,8 +43,7 @@ struct ImageZoomView: View {
         .background(Color.black).ignoresSafeArea(.container)
         .focusable(true).focused($focused)
         .digitalCrownRotation($zoom,from:1,through:6,by:0.1,sensitivity:.low,isContinuous:false,isHapticFeedbackEnabled:false)
-        .focusEffectDisabled()
-        .digitalCrownAccessory(.hidden)
+        .readerInputWithoutIndicators()
         .onAppear { focused = true }
     }
 

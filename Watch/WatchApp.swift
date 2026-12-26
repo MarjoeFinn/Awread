@@ -6,7 +6,10 @@ struct WristReaderWatchApp: App {
     @StateObject private var library = LibraryStore()
     @StateObject private var link = WatchLink()
     var body: some Scene {
-        WindowGroup { WatchHome(library: library,link: link) }
+        WindowGroup {
+            WatchHome(library:library,link:link)
+                .scrollIndicators(.never,axes:[.horizontal,.vertical])
+        }
     }
 }
 
@@ -94,6 +97,16 @@ struct BookReaderLoader: View {
                 book=loaded
             } catch { self.error=error.localizedDescription }
         }
+    }
+}
+
+extension View {
+    /// Use at each input owner, including separately presented sheets. A hidden
+    /// indicator can be re-enabled by system controls. Never takes precedence.
+    func readerInputWithoutIndicators() -> some View {
+        self.digitalCrownAccessory(.hidden)
+            .focusEffectDisabled()
+            .scrollIndicators(.never,axes:[.horizontal,.vertical])
     }
 }
 
@@ -275,8 +288,9 @@ struct ReaderView: View {
             .ignoresSafeArea(.container)
             .focusable(true).focused($focused)
             .digitalCrownRotation(crownInput)
-            .digitalCrownAccessory(.hidden)
-            .focusEffectDisabled()
+            // The Crown draws its own indicator on the focused view, independently
+            // of any ScrollView underneath. Apply this *after* binding rotation.
+            .readerInputWithoutIndicators()
             .onAppear { crownGate.reset(at:crown); focused = true }
             .onChange(of:crownTravel) { _,_ in crownGate.reset(at:crown) }
             .onChange(of:focused) { _,_ in crownGate.reset(at:crown) }
@@ -325,8 +339,6 @@ private struct HandPageScroll: View {
             Color.clear.frame(width:size.width,height:size.height * 2)
         }
         .frame(width:size.width,height:size.height)
-        .scrollIndicators(.hidden)
-        .focusEffectDisabled()
         .scrollInputBehavior(.enabled,for:.handGestureShortcut)
         .focusable(false)
         .onScrollGeometryChange(for:Bool.self) { geometry in
@@ -341,6 +353,7 @@ private struct HandPageScroll: View {
             }
         }
         .id(current)
+        .readerInputWithoutIndicators()
     }
 }
 
@@ -366,6 +379,7 @@ private struct CrownCalibration: View {
         }
         .focusable(true).focused($focused)
         .digitalCrownRotation($position)
+        .readerInputWithoutIndicators()
         .onAppear { focused = true }
     }
 }
@@ -429,7 +443,10 @@ private struct ReaderMenu: View {
                     }
                 }
             }
-        }.onAppear { page = (frame?.position.pdfPage ?? 0)+1 }
+        }
+        .scrollIndicators(.never,axes:[.horizontal,.vertical])
+        .digitalCrownAccessory(.hidden)
+        .onAppear { page = (frame?.position.pdfPage ?? 0)+1 }
         .sheet(isPresented:$calibrating) { CrownCalibration(result:$crownOverride) }
     }
 }
