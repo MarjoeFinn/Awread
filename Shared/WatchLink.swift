@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CoreGraphics
 import WatchConnectivity
 
 final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
@@ -7,12 +8,20 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var transferring = 0
     @Published var error: String?
     @Published private(set) var receivedRevision = 0
-    @Published private(set) var settings = ReaderSettings.load()
+    @Published private(set) var settings = ReaderSettings.load() {
+        didSet {
+            if oldValue.wallpaper?.id != settings.wallpaper?.id {
+                wallpaperImage = settings.wallpaper.flatMap { PageRaster.image($0.jpeg) }
+            }
+        }
+    }
+    private(set) var wallpaperImage: CGImage?
 
     private let session: WCSession? = WCSession.isSupported() ? .default : nil
 
     override init() {
         super.init()
+        wallpaperImage = settings.wallpaper.flatMap { PageRaster.image($0.jpeg) }
         #if os(watchOS)
         let key = "reader.crownDistanceOverride"
         let legacy = UserDefaults.standard.double(forKey:key)
@@ -44,6 +53,9 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
     func updateSettings(_ value: ReaderSettings) {
         var cleaned = value.clamped
         cleaned.markEdits(from:settings)
+        #if os(iOS)
+        if cleaned.wallpaper == nil && settings.wallpaper != nil { WallpaperDraft.remove() }
+        #endif
         cleaned.save()
         settings = cleaned
         publishSettings()
@@ -52,7 +64,12 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
     private func publishSettings() {
         guard let session, session.activationState == .activated else { return }
         do {
-            try session.updateApplicationContext(["settings": JSONEncoder().encode(settings)])
+            var payload = settings
+            #if os(watchOS)
+            // The phone owns the image. Don't echo it on watch-side calibration.
+            payload.wallpaper = nil
+            #endif
+            try session.updateApplicationContext(["settings": JSONEncoder().encode(payload)])
         } catch { self.error = error.localizedDescription }
     }
 

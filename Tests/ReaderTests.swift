@@ -235,6 +235,93 @@ final class ReaderTests: XCTestCase {
         }
     }
 
+    func testHandTurnFiresAtStartOnly() {
+        var gate = HandScrollGate()
+        XCTAssertFalse(gate.move(to:0,time:0))
+        XCTAssertFalse(gate.move(to:0.8,time:0.01))
+        XCTAssertTrue(gate.move(to:1.1,time:0.02))
+        for i in 2...223 {
+            XCTAssertFalse(gate.move(to:CGFloat(i),time:0.02+Double(i)*0.002))
+        }
+        gate.settle(at:223)
+        XCTAssertTrue(gate.move(to:225,time:0.47))
+        XCTAssertFalse(gate.move(to:446,time:0.51))
+        // Recover if the end of the previous animation was not delivered.
+        XCTAssertTrue(gate.move(to:450,time:1.5))
+        XCTAssertFalse(gate.move(to:.nan,time:2))
+    }
+
+    func testHandTurnRepeatedScrollingAndRewind() {
+        var gate = HandScrollGate()
+        var turns = 0
+        var base: CGFloat = 0
+        for screen in 1...120 {
+            let t = Double(screen)
+            for dy: CGFloat in [0,0.25,2,35,109,222,223] {
+                if gate.move(to:base+dy,time:t+Double(dy)/1000) { turns += 1 }
+            }
+            base += 223
+            gate.settle(at:base)
+            if screen.isMultiple(of:33) {
+                XCTAssertFalse(gate.move(to:0,time:t+0.4))
+                base = 0
+                gate.settle(at:0)
+            }
+        }
+        XCTAssertEqual(turns,120)
+    }
+
+    func testWallpaperCropCoverageAndBounds() {
+        let canvas = CGSize(width:187,height:223)
+        for source in [CGSize(width:2048,height:400),CGSize(width:500,height:1900),canvas] {
+            let initial = WallpaperCrop()
+            let box = initial.rect(source:source,canvas:canvas)
+            XCTAssertEqual(box.midX,canvas.width/2,accuracy:0.001)
+            XCTAssertEqual(box.midY,canvas.height/2,accuracy:0.001)
+            for x: CGFloat in [-10000,0,10000] {
+                let crop = initial.adjusted(source:source,canvas:canvas,drag:CGSize(width:x,height:-x),scale:9)
+                XCTAssertEqual(crop.zoom,6)
+                let rect = crop.rect(source:source,canvas:canvas)
+                XCTAssertLessThanOrEqual(rect.minX,0.001)
+                XCTAssertLessThanOrEqual(rect.minY,0.001)
+                XCTAssertGreaterThanOrEqual(rect.maxX,canvas.width-0.001)
+                XCTAssertGreaterThanOrEqual(rect.maxY,canvas.height-0.001)
+                XCTAssertEqual(rect.width/rect.height,source.width/source.height,accuracy:0.0001)
+            }
+        }
+    }
+
+    func testWallpaperJPEGSyncAndOpacity() throws {
+        let image = UIGraphicsImageRenderer(size:CGSize(width:400,height:300)).image { ctx in
+            UIColor.blue.setFill()
+            ctx.fill(CGRect(x:0,y:0,width:400,height:300))
+            UIColor.red.setFill()
+            ctx.fill(CGRect(x:0,y:0,width:200,height:300))
+        }
+        let data = try WallpaperDraft.prepare(try XCTUnwrap(image.pngData()))
+        let draft = WallpaperDraft(id:UUID(),source:data,crop:WallpaperCrop(zoom:2,x:1,y:0))
+        let photo = try draft.export(transparency:0.65)
+        XCTAssertLessThanOrEqual(photo.jpeg.count,ReadingWallpaper.byteLimit)
+        XCTAssertEqual(photo.opacity,0.35,accuracy:0.001)
+        let cg = try XCTUnwrap(PageRaster.image(photo.jpeg))
+        XCTAssertEqual(Double(cg.width)/Double(cg.height),187.0/223,accuracy:0.01)
+        let context = try XCTUnwrap(CGContext(data:nil,width:1,height:1,bitsPerComponent:8,bytesPerRow:4,
+            space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+        context.draw(cg,in:CGRect(x:0,y:0,width:1,height:1))
+        let pixel = try XCTUnwrap(context.data).assumingMemoryBound(to:UInt8.self)
+        withExtendedLifetime(context) { XCTAssertGreaterThan(pixel[0],pixel[2]) }
+        var settings = ReaderSettings()
+        settings.wallpaper = photo
+        let payload = try JSONEncoder().encode(settings)
+        XCTAssertLessThan(payload.count,60*1024)
+        let restored = try JSONDecoder().decode(ReaderSettings.self,from:payload)
+        XCTAssertEqual(restored.wallpaper,photo)
+        XCTAssertEqual(restored.layoutStyle,ReaderSettings().layoutStyle)
+        XCTAssertEqual(try draft.export(transparency:1).opacity,0)
+        XCTAssertEqual(try draft.export(transparency:0).opacity,1)
+        XCTAssertThrowsError(try WallpaperDraft.prepare(Data([0,1,2])))
+    }
+
     func testShortcutRestoresAfterMenuAndWake() {
         let states = [(true,false,true),(true,true,false),(false,false,false),(true,false,true)]
         for (active,obstructed,expected) in states {

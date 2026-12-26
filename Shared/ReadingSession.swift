@@ -165,3 +165,33 @@ enum PageShortcut {
         preference && active && !obstructed && hasNext
     }
 }
+
+/// React to the leading edge, never to each frame of the scroll animation.
+/// A quiet interval also re-arms input if watchOS omitted the idle callback.
+struct HandScrollGate {
+    private var anchor: CGFloat = 0
+    private var last: CGFloat = 0
+    private var lastMotion: TimeInterval?
+    private var fired = false
+
+    mutating func settle(at y: CGFloat) {
+        guard y.isFinite else { return }
+        anchor = max(0,y)
+        last = anchor
+        lastMotion = nil
+        fired = false
+    }
+
+    mutating func move(to y: CGFloat, time: TimeInterval) -> Bool {
+        guard y.isFinite, time.isFinite else { return false }
+        if y <= 0 { settle(at:0); return false }
+        if let previous = lastMotion, time - previous > 0.24 {
+            settle(at:last)
+        }
+        lastMotion = time
+        last = y
+        guard !fired, y - anchor > 1 else { return false }
+        fired = true
+        return true
+    }
+}
