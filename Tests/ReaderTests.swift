@@ -235,6 +235,47 @@ final class ReaderTests: XCTestCase {
         }
     }
 
+    func testTouchModesAndInteractiveCancel() throws {
+        let screen = CGSize(width:187,height:223)
+        XCTAssertEqual(ReaderSettings().touchMode,.instant)
+        XCTAssertEqual(TouchMode.scroll.movement(CGSize(width:0,height:-111.5),in:screen),0.5)
+        XCTAssertNil(TouchMode.scroll.movement(CGSize(width:80,height:10),in:screen))
+        XCTAssertFalse(TouchMode.scroll.commits(0.5,projected:2))
+        XCTAssertTrue(TouchMode.scroll.commits(-1,projected:-1))
+        for mode in [TouchMode.curl,.slide,.cover] {
+            XCTAssertFalse(mode.commits(0.08,projected:0.1))
+            XCTAssertTrue(mode.commits(0.4,projected:0.4))
+            XCTAssertTrue(mode.commits(-0.15,projected:-0.8))
+            XCTAssertFalse(mode.commits(-0.15,projected:0.8))
+            XCTAssertNil(mode.movement(CGSize(width:1,height:50),in:screen))
+        }
+        for mode in TouchMode.allCases {
+            var phone = ReaderSettings(), watch = ReaderSettings()
+            phone.touchMode = mode
+            phone.markEdits(from:watch,at:99)
+            watch.mergeNewerControls(from:try JSONDecoder().decode(ReaderSettings.self,from:JSONEncoder().encode(phone)))
+            XCTAssertEqual(watch.touchMode,mode)
+            XCTAssertEqual(watch.layoutStyle,ReaderSettings().layoutStyle)
+            XCTAssertEqual(watch.pinchMode,.twice)
+        }
+    }
+
+    func testFoldAndPDFScrollGeometry() {
+        for i in 0...100 {
+            let t = CGFloat(i)/100
+            let a = PageFold(width:187,progress:t,fromBottom:true)
+            let b = PageFold(width:187,progress:t,fromBottom:false)
+            XCTAssertEqual(a.tilt,-b.tilt,accuracy:0.001)
+            XCTAssertGreaterThanOrEqual(a.middle-abs(a.tilt),-0.001)
+            XCTAssertLessThanOrEqual(a.middle+abs(a.tilt),187.001)
+            if i == 0 || i == 100 { XCTAssertEqual(a.band,0,accuracy:0.001) }
+        }
+        let strips = [CGRect(x:0,y:0,width:150,height:200),CGRect(x:0,y:165,width:150,height:200)]
+        XCTAssertEqual(ReaderPage.stride(in:strips,at:0,step:1),0.825,accuracy:0.0001)
+        XCTAssertEqual(ReaderPage.stride(in:strips,at:1,step:-1),0.825,accuracy:0.0001)
+        XCTAssertEqual(ReaderPage.stride(in:strips,at:1,step:1),1)
+    }
+
     func testZoomDismissalRearmsNativeScrolling() {
         var panel = ReaderPanel()
         for cycle in 1...40 {

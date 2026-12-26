@@ -137,6 +137,19 @@ struct ReaderView: View {
     @State private var crownGate = CrownPageGate()
     private var crownTravel: Double { link.settings.crownTravel }
     @State private var panel = ReaderPanel()
+    @State private var preview: ReaderPage?
+    @State private var fraction: CGFloat = 0
+    @State private var motionDirection = 1
+    @State private var dragBase: CGFloat?
+    @State private var lowerCorner = true
+    @State private var animating = false
+    @State private var launchTap = false
+    @State private var motionToken = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var touchMode: TouchMode {
+        let choice = link.settings.touchMode
+        return reduceMotion && choice != .scroll ? .instant : choice
+    }
     @State private var leaving = false
     @State private var pendingJump: ReadingPosition?
     @AppStorage("reader.fullScreen") private var immersive = true
@@ -165,6 +178,7 @@ struct ReaderView: View {
 
     private func turn(_ direction: Int) {
         guard !panel.blocksInput, !leaving, phase == .active else { return }
+        resetTouch()
         session.turn(direction)
     }
 
@@ -181,13 +195,13 @@ struct ReaderView: View {
                     .opacity(wallpaper.opacity)
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
-            pageImage(area)
+            pageSurface(area)
                 .frame(width:area.width,height:area.height)
                 .blendMode(usePaperImage ? .multiply : .normal)
                 .accessibilityHidden(singlePinchEnabled)
                 .padding(.top,window.top)
                 .padding(.bottom,window.bottom)
-                .transaction { $0.disablesAnimations = true; $0.animation = nil }
+                .clipped()
             if doubleTapEnabled {
                 HandPageScroll(size:size) { turn(1) }
                     .id(panel.revision)
@@ -196,11 +210,11 @@ struct ReaderView: View {
                 .gesture(SpatialTapGesture().onEnded { event in
                     switch ReaderTapZone.hit(event.location,in:size) {
                     case .menu: showMenu()
-                    case .previous: turn(-1)
-                    case .next: turn(1)
+                    case .previous: tapTurn(-1)
+                    case .next: tapTurn(1)
                     }
                 })
-                .highPriorityGesture(swipe)
+                .highPriorityGesture(swipe(area))
                 .accessibilityElement()
                 .modifier(ReadingAction(single:singlePinchEnabled) { turn(1) })
                 .accessibilityAction(named:Text("目录和阅读设置")) { showMenu() }
@@ -212,8 +226,29 @@ struct ReaderView: View {
             }
         }
         .frame(width:size.width,height:size.height)
+        .onChange(of:touchMode) { _,_ in resetTouch() }
         .onChange(of:spec,initial:true) { _,value in
+            resetTouch()
             session.layout(size:value.size,style:value.style,scale:value.scale,original:value.original,rounded:value.immersive)
+        }
+    }
+
+    @ViewBuilder private func pageSurface(_ area: CGSize) -> some View {
+        if let current = session.page, let other = preview {
+            PageMotion(current:current,other:other,mode:touchMode,direction:motionDirection,
+                       fromBottom:lowerCorner,scale:scale,paper:book.format == .pdf ? .white : background,
+                       progress:fraction)
+                .frame(width:area.width,height:area.height)
+                .accessibilityLabel(Text(current.label))
+                .onAppear {
+                    if launchTap {
+                        launchTap = false
+                        finishMotion(commit:true)
+                    }
+                }
+        } else {
+            pageImage(area)
+                .transaction { $0.disablesAnimations = true; $0.animation = nil }
         }
     }
 
@@ -278,13 +313,122 @@ struct ReaderView: View {
         .padding(.leading,13).padding(.trailing,60)
     }
 
-    private var swipe: some Gesture {
-        DragGesture(minimumDistance:18).onEnded { v in
-            let dx = v.translation.width
-            guard abs(dx) > abs(v.translation.height), abs(dx) >= 20 else { return }
-            if dx > 32 && v.startLocation.x <= 16 { back() }
-            else { turn(dx < 0 ? 1 : -1) }
+    private func resetTouch() {
+        motionToken &+= 1
+        animating = false
+        launchTap = false
+        preview = nil
+        fraction = 0
+        dragBase = nil
+    }
+
+    private func loadPreview(_ direction: Int) -> Bool {
+        guard let page = session.preview(direction), page.image != nil, session.page?.image != nil else {
+            preview = nil
+            fraction = 0
+            return false
         }
+        if direction != motionDirection { fraction = 0 }
+        motionDirection = direction
+        preview = page
+        return true
+    }
+
+    private func tapTurn(_ direction: Int) {
+        guard !panel.blocksInput, !leaving, phase == .active else { return }
+        if animating { finishImmediately() }
+        if touchMode == .instant || reduceMotion { turn(direction); return }
+        if preview != nil && direction != motionDirection {
+            finishMotion(commit:false)
+            return
+        }
+        let mounted = preview != nil
+        guard loadPreview(direction) else { turn(direction); return }
+        lowerCorner = true
+        if mounted { finishMotion(commit:true) }
+        else { launchTap = true }
+    }
+
+    private func finishImmediately() {
+        let step = motionDirection
+        let commit = fraction == 1
+        resetTouch()
+        if commit { session.turn(step) }
+    }
+
+    private func finishMotion(commit: Bool) {
+        let token = motionToken
+        let direction = motionDirection
+        let end: CGFloat = commit ? 1 : 0
+        let duration = max(0.08,touchMode.duration * Double(abs(end-fraction)))
+        animating = true
+        withAnimation(.easeOut(duration:duration),completionCriteria:.removed) {
+            fraction = end
+        } completion: {
+            guard motionToken == token else { return }
+            resetTouch()
+            if commit && !panel.blocksInput && phase == .active { session.turn(direction) }
+        }
+    }
+
+    private func strideFor(_ direction: Int) -> CGFloat {
+        touchMode == .scroll ? (session.page?.scrollStride(direction) ?? 1) : 1
+    }
+
+    private func swipe(_ area: CGSize) -> some Gesture {
+        DragGesture(minimumDistance:9)
+            .onChanged { value in
+                guard !panel.blocksInput, phase == .active, !leaving, touchMode != .instant else { return }
+                let delta = value.translation
+                if value.startLocation.x <= 16 && delta.width > abs(delta.height) { return }
+                guard let move = touchMode.movement(delta,in:area) else { return }
+                if animating { finishImmediately() }
+                if dragBase == nil {
+                    lowerCorner = value.startLocation.y >= area.height/2
+                    dragBase = fraction * CGFloat(motionDirection) * strideFor(motionDirection)
+                }
+                let offset = (dragBase ?? 0) + move
+                let direction = offset < 0 ? -1 : 1
+                guard loadPreview(direction) else { return }
+                fraction = min(1,abs(offset)/strideFor(direction))
+            }
+            .onEnded { value in
+                let delta = value.translation
+                if value.startLocation.x <= 16 && delta.width > abs(delta.height) && delta.width > 32 {
+                    resetTouch()
+                    back()
+                    return
+                }
+                guard !animating, !panel.blocksInput, phase == .active, !leaving else { return }
+                let base = dragBase ?? 0
+                dragBase = nil
+                guard let move = touchMode.movement(delta,in:area) else {
+                    if preview != nil && touchMode != .scroll { finishMotion(commit:false) }
+                    return
+                }
+                let offset = base + move
+                let predicted = touchMode.movement(value.predictedEndTranslation,in:area) ?? move
+                let direction = offset < 0 ? -1 : 1
+                let commit = touchMode.commits(offset/strideFor(direction),projected:base+predicted)
+                if touchMode == .instant {
+                    if commit { turn(direction) }
+                    return
+                }
+                guard loadPreview(direction) else {
+                    if commit || (touchMode == .scroll && abs(move) > 0.15) { turn(direction) }
+                    return
+                }
+                fraction = min(1,abs(offset)/strideFor(direction))
+                if touchMode == .scroll {
+                    // Free vertical scroll. Preserve the partial offset across
+                    // drags and carry any remainder into the following page.
+                    if commit {
+                        let extra = abs(offset)-strideFor(direction)
+                        turn(direction)
+                        if extra > 0.002 && loadPreview(direction) { fraction = min(0.99,extra/strideFor(direction)) }
+                    } else if fraction < 0.002 { resetTouch() }
+                } else { finishMotion(commit:commit) }
+            }
     }
 
     private var crownInput: Binding<Double> {
@@ -293,11 +437,12 @@ struct ReaderView: View {
             let enabled = link.settings.crownPageTurn && focused && phase == .active
                 && !panel.blocksInput && !leaving && session.page != nil
             let steps = crownGate.update(to:value,enabled:enabled,travel:crownTravel)
-            if steps != 0 { session.turnByCrown(steps) }
+            if steps != 0 { resetTouch(); session.turnByCrown(steps) }
         })
     }
 
     private func showMenu() {
+        resetTouch()
         focused = false
         panel.present()
     }
@@ -342,10 +487,10 @@ struct ReaderView: View {
             }
             .onChange(of:phase) { _,new in
                 crownGate.reset(at:crown)
-                if new != .active { session.flush() }
+                if new != .active { resetTouch(); session.flush() }
                 else if !panel.blocksInput && !leaving { focused = true }
             }
-            .onDisappear { session.flush() }
+            .onDisappear { resetTouch(); session.flush() }
     }
 }
 
@@ -497,7 +642,10 @@ private struct WatchControls: View {
     }
 
     var body: some View {
-        Section("捏合翻页") {
+        Section("翻页方式") {
+            Picker("触屏",selection:settings.touchMode) {
+                ForEach(TouchMode.allCases) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.navigationLink)
             Picker("手势",selection:settings.pinchMode) {
                 ForEach(PinchMode.allCases) { mode in
                     Text(mode == .once ? "互点一下" : mode.rawValue).tag(mode)
