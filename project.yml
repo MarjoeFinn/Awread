@@ -8,10 +8,13 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.3.4"
-    CURRENT_PROJECT_VERSION: "10"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "11"
     CODE_SIGN_STYLE: Automatic
 packages:
+  libarchive-for-swift:
+    url: https://github.com/matteo-pacini/libarchive-for-swift.git
+    exactVersion: 1.0.0
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation.git
     exactVersion: 0.9.20
@@ -21,6 +24,8 @@ targets:
     platform: iOS
     sources: [Shared, Phone]
     dependencies:
+      - package: libarchive-for-swift
+        product: libarchive
       - package: ZIPFoundation
       - target: WristReaderWatch
         embed: true

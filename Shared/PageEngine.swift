@@ -9,6 +9,7 @@ struct ReaderPage {
     let original: CGImage?
     let label: String
     let progress: String
+    var flowHeight: CGFloat = 0
     var previousStride: CGFloat = 1
     var nextStride: CGFloat = 1
 
@@ -31,12 +32,14 @@ final class PageEngine {
     private let size: CGSize
     private let originalPDF: Bool
     private let rounded: Bool
+    private let continuous: Bool
     private let scale: CGFloat
     private var document: CGPDFDocument?
     private var papers = [(Int, Paper)]()
     private var pagers = [(Int, Int, TextPager)]()
 
-    init(book: Book, settings: ReaderSettings, size: CGSize, scale: CGFloat, originalPDF: Bool, rounded: Bool = false) {
+    init(book: Book, settings: ReaderSettings, size: CGSize, scale: CGFloat, originalPDF: Bool, rounded: Bool = false, continuous: Bool = false) {
+        self.continuous = continuous
         self.book = book
         self.settings = settings.clamped
         self.size = size
@@ -51,7 +54,7 @@ final class PageEngine {
            let provider = CGDataProvider(data: data as CFData) { document = CGPDFDocument(provider) }
         guard let page = document?.page(at: index+1),
               let image = PageRaster.pdf(page, maxPixels: 960) else { return nil }
-        let result = Paper(image, viewport: size, original: originalPDF, fullHeight: rounded)
+        let result = Paper(image, viewport: size, original: originalPDF, fullHeight: rounded,continuous:continuous)
         papers.append((index, result))
         if papers.count > 3 { papers.removeFirst() }
         return result
@@ -70,6 +73,9 @@ final class PageEngine {
         let image = item.flatMap { $0.full.cropping(to:$0.slices[n]) } ?? item?.full
         var page = ReaderPage(position:ReadingPosition(pdfPage:i,pdfSlice:n), previous:previous, next:next,
                           image:image, original:item?.full, label:"PDF 第 \(i+1) 页", progress:progress)
+        if continuous, let image {
+            page.flowHeight = min(size.height,CGFloat(image.height)*size.width/CGFloat(image.width))
+        }
         if let item {
             page.nextStride = ReaderPage.stride(in:item.slices,at:n,step:1)
             page.previousStride = ReaderPage.stride(in:item.slices,at:n,step:-1)
@@ -104,7 +110,7 @@ final class PageEngine {
             if let found = pagers.first(where:{ $0.0 == p.chapter && $0.1 == p.block }) {
                 pager = found.2
             } else {
-                pager = TextPager(block.text,size:size,settings:settings,rounded:rounded)
+                pager = TextPager(block.text,size:size,settings:settings,rounded:rounded,continuous:continuous)
                 pagers.append((p.chapter,p.block,pager))
                 if pagers.count > 3 { pagers.removeFirst() }
             }
@@ -118,8 +124,12 @@ final class PageEngine {
         }
         let fraction = (Double(p.block) + Double(index+1)/Double(count)) / Double(chapter.blocks.count)
         let percent = Int(100 * (Double(p.chapter) + fraction) / Double(book.chapters.count))
-        return ReaderPage(position:p,previous:previous,next:next,image:image,
+        var result = ReaderPage(position:p,previous:previous,next:next,image:image,
                           original:block.kind == .image ? image : nil,label:label,
                           progress:"\(percent)% · \(index+1)/\(count)")
+        if continuous, let image, block.kind == .text {
+            result.flowHeight = CGFloat(image.height)/scale
+        }
+        return result
     }
 }

@@ -248,3 +248,151 @@ private final class XHTMLText: NSObject, XMLParserDelegate {
         if n == "body" { inBody = false }
     }
 }
+
+import libarchive
+
+enum BatchError: LocalizedError {
+    case archive, password, budget
+    var errorDescription: String? {
+        switch self {
+        case .archive: return "压缩包损坏或格式不支持"
+        case .password: return "不支持加密压缩包"
+        case .budget: return "本次导入超出文件数或解压大小限制"
+        }
+    }
+}
+
+/// Paths are metadata only. No archive-controlled name is ever used for a write.
+struct BookBatch {
+    static let formats: Set<String> = ["txt","epub","pdf"]
+    static let archives: Set<String> = ["zip","rar","7z","tar","tgz","gz","bz2","xz"]
+    var directories = Set<[String]>()
+    var imported = [(BookSummary,[String])]()
+    var failures = [String]()
+    private var remaining = 1024*1024*1024
+    private var entries = 0
+    private let encoding: TXTEncoding
+
+    init(encoding: TXTEncoding) { self.encoding = encoding }
+
+    static func components(_ name: String) -> [String]? {
+        let path = name.replacingOccurrences(of:"\\",with:"/")
+        guard !path.hasPrefix("/"), !path.contains("\0") else { return nil }
+        let parts = path.split(separator:"/").filter { $0 != "." }.map(String.init)
+        guard !parts.isEmpty, parts.count <= 64,
+              !parts.contains(where:{ $0.hasPrefix(".") || $0 == "__MACOSX" || $0.contains(":") }) else { return nil }
+        return parts
+    }
+
+    mutating func load(_ urls: [URL]) {
+        for url in urls {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let before = imported.count, errors = failures.count
+                try visit(url,path:[])
+                if before == imported.count && errors == failures.count {
+                    failures.append(url.lastPathComponent+"：未找到 TXT、EPUB 或 PDF")
+                }
+            } catch { failures.append(url.lastPathComponent+"："+error.localizedDescription) }
+        }
+    }
+
+    private mutating func visit(_ url: URL, path: [String]) throws {
+        entries += 1
+        guard entries <= 20000, path.count < 64 else { throw BatchError.budget }
+        let info = try url.resourceValues(forKeys:[.isDirectoryKey,.isRegularFileKey,.isSymbolicLinkKey])
+        guard info.isSymbolicLink != true else { return }
+        let ext = url.pathExtension.lowercased()
+        if info.isDirectory == true {
+            let child = path+[url.lastPathComponent]
+            directories.insert(child)
+            let files = try FileManager.default.contentsOfDirectory(at:url,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey],options:.skipsHiddenFiles)
+            for file in files.sorted(by:{ $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) where file.lastPathComponent != "__MACOSX" {
+                do { try visit(file,path:child) }
+                catch BatchError.budget { throw BatchError.budget }
+                catch { failures.append(file.lastPathComponent+"："+error.localizedDescription) }
+            }
+        } else if info.isRegularFile == true {
+            if Self.formats.contains(ext) { try save(url,path:path,title:nil) }
+            else if Self.archives.contains(ext) {
+                try expand(url,path:path+[url.deletingPathExtension().lastPathComponent],depth:0)
+            }
+        }
+    }
+
+    private mutating func save(_ url: URL, path: [String], title: String?) throws {
+        let summary = try autoreleasepool { () throws -> BookSummary in
+            var book = try BookImporter.load(url,txtEncoding:encoding)
+            if let title, book.format != .epub || book.title == url.deletingPathExtension().lastPathComponent {
+                book.title = title
+                if book.format == .txt && book.chapters.count == 1 && book.chapters[0].title == url.deletingPathExtension().lastPathComponent {
+                    book.chapters[0].title = title
+                }
+            }
+            _ = try BookFiles.save(book)
+            return book.summary
+        }
+        imported.append((summary,path))
+    }
+
+    private mutating func expand(_ url: URL, path: [String], depth: Int) throws {
+        guard depth <= 3, path.count <= 64 else { throw BatchError.budget }
+        guard let handle = archive_read_new() else { throw BatchError.archive }
+        defer { archive_read_free(handle) }
+        archive_read_support_format_zip(handle)
+        archive_read_support_format_rar(handle)
+        archive_read_support_format_rar5(handle)
+        archive_read_support_format_7zip(handle)
+        archive_read_support_format_tar(handle)
+        archive_read_support_filter_gzip(handle)
+        archive_read_support_filter_xz(handle)
+        archive_read_support_filter_bzip2(handle)
+        guard url.path.withCString({ archive_read_open_filename(handle,$0,65536) }) == ARCHIVE_OK else { throw BatchError.archive }
+        var buffer = [UInt8](repeating:0,count:65536)
+        while true {
+            var entry: OpaquePointer?
+            let status = archive_read_next_header(handle,&entry)
+            if status == ARCHIVE_EOF { break }
+            entries += 1
+            guard entries <= 20000 else { throw BatchError.budget }
+            guard status == ARCHIVE_OK || status == ARCHIVE_WARN, let item = entry else { throw BatchError.archive }
+            guard archive_entry_is_encrypted(item) == 0 else { throw BatchError.password }
+            guard let raw = archive_entry_pathname_utf8(item) ?? archive_entry_pathname(item) else { continue }
+            let bytes = Data(bytes:raw,count:strlen(raw))
+            guard let name = String(data:bytes,encoding:.utf8) ?? TXTEncoding.gb18030.decode(bytes),
+                  let parts = Self.components(name), let leaf = parts.last else { continue }
+            let kind = UInt32(archive_entry_filetype(item))
+            guard path.count + parts.count <= 65 else { throw BatchError.budget }
+            if kind == 0o040000 { directories.insert(path+parts); continue }
+            guard kind == 0o100000, archive_entry_hardlink(item) == nil, archive_entry_symlink(item) == nil else { continue }
+            let ext = (leaf as NSString).pathExtension.lowercased()
+            let nested = Self.archives.contains(ext)
+            guard nested || Self.formats.contains(ext) else { continue }
+            let cap = nested ? 256*1024*1024 : BookFiles.maxInputBytes
+            if archive_entry_size(item) > Int64(cap) { failures.append(leaf+"：文件过大"); continue }
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+            defer { try? FileManager.default.removeItem(at:temp) }
+            try Data().write(to:temp)
+            let file = try FileHandle(forWritingTo:temp)
+            defer { try? file.close() }
+            var size = 0
+            while true {
+                let count = buffer.withUnsafeMutableBytes { archive_read_data(handle,$0.baseAddress,$0.count) }
+                if count == 0 { break }
+                guard count > 0 else { throw BatchError.archive }
+                guard count <= remaining, count <= cap-size else { throw BatchError.budget }
+                remaining -= count
+                size += count
+                try file.write(contentsOf:Data(buffer.prefix(count)))
+            }
+            let parent = path + Array(parts.dropLast())
+            let title = (leaf as NSString).deletingPathExtension
+            do {
+                if nested { try expand(temp,path:parent+[title],depth:depth+1) }
+                else { try save(temp,path:parent,title:title) }
+            } catch BatchError.budget { throw BatchError.budget }
+            catch { failures.append(leaf+"："+error.localizedDescription) }
+        }
+    }
+}
