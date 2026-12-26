@@ -1,17 +1,24 @@
-"""Limit Xcode 26 single-target watch embedding adjustment to its copy phase."""
+"""Keep the modern Watch app at the standard location in the iOS wrapper."""
 from pathlib import Path
-import re, subprocess
-p=Path("WristReader.xcodeproj/project.pbxproj")
-s=p.read_text()
-v=subprocess.check_output(["xcodebuild","-version"],text=True)
-if int(re.search(r"Xcode (\d+)",v).group(1))>=26:
-    pattern=r"(?ms)^\s*[A-Fa-f0-9]+ /\* Embed Watch Content \*/ = \{.*?^\s*\};"
-    def fix(m):
-        return m.group().replace('dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";','dstPath = "";').replace('dstSubfolderSpec = 16;','dstSubfolderSpec = 13;')
-    patched,n=re.subn(pattern,fix,s)
-    p.write_text(patched)
-    if n: print("Verified watch embed phase; applied legacy path correction if needed.")
-    else:
-        if "Embed Watch Content" not in s and "Embed App Extensions" not in s:
-            print("Inspect generated project: no named watch or app extensions embed phase.")
-        else: print("Watch embedding already generated under the current naming.")
+import re
+
+project = Path("WristReader.xcodeproj/project.pbxproj")
+source = project.read_text()
+pattern = r"(?ms)^[ \t]*[A-Fa-f0-9]+ /\* Embed Watch Content \*/ = \{.*?^[ \t]*\};"
+
+def fix(match):
+    block = match.group()
+    if "PBXCopyFilesBuildPhase" not in block or "WristReaderWatch.app" not in block:
+        raise SystemExit("Unexpected Watch embed phase")
+    for key, value in [("dstPath", '"$(CONTENTS_FOLDER_PATH)/Watch"'), ("dstSubfolderSpec", "16")]:
+        block, n = re.subn(rf'{key} = [^;]*;', f'{key} = {value};', block)
+        if n != 1:
+            raise SystemExit(f"Unexpected {key} count in Watch embed phase")
+    return block
+
+result, count = re.subn(pattern, fix, source)
+if count != 1:
+    raise SystemExit("Expected exactly one Embed Watch Content copy phase")
+if result != source:
+    project.write_text(result)
+print("Verified iOS wrapper Watch/ destination")

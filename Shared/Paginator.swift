@@ -5,7 +5,7 @@ import CoreGraphics
 struct TextPager {
     let text: NSString
     let ranges: [NSRange]
-    let attributed: NSAttributedString
+    private let framesetter: CTFramesetter
     let size: CGSize
     let settings: ReaderSettings
 
@@ -37,8 +37,9 @@ struct TextPager {
             NSAttributedString.Key(kCTParagraphStyleAttributeName as String):style,
             NSAttributedString.Key(kCTKernAttributeName as String):settings.characterSpacing
         ]
-        let attr = NSAttributedString(string:string,attributes:attributes); self.attributed = attr
+        let attr = NSAttributedString(string:string,attributes:attributes)
         let framesetter = CTFramesetterCreateWithAttributedString(attr as CFAttributedString)
+        self.framesetter = framesetter
         let path = CGPath(rect: CGRect(origin:.zero,size:self.size), transform:nil)
         let ns = string as NSString
         var start = 0, pages: [NSRange] = []
@@ -57,7 +58,12 @@ struct TextPager {
     }
 
     func pageIndex(offset: Int) -> Int {
-        ranges.lastIndex(where: { $0.location <= offset }) ?? 0
+        var lo = 0, hi = ranges.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if ranges[mid].location <= offset { lo = mid + 1 } else { hi = mid }
+        }
+        return max(0, lo - 1)
     }
 
     func pageText(_ index: Int) -> String {
@@ -72,7 +78,6 @@ struct TextPager {
         ctx.scaleBy(x:scale,y:scale)
         ctx.setFillColor(CGColor(red:bg.0,green:bg.1,blue:bg.2,alpha:1)); ctx.fill(CGRect(origin:.zero,size:size))
         ctx.textMatrix = .identity
-        let framesetter = CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location:range.location,length:range.length),CGPath(rect:CGRect(origin:.zero,size:size),transform:nil),nil)
         CTFrameDraw(frame,ctx)
         return ctx.makeImage()

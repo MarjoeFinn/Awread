@@ -1,12 +1,29 @@
+"""Validate companion association and executable permissions before export."""
 from pathlib import Path
-import zipfile, sys
-root=Path("Build/Build/Products/Release-iphoneos/WristReader.app")
-if not root.is_dir(): raise SystemExit("Cannot locate iOS device app")
-embedded=list(root.glob("Watch/*.app"))+list(root.glob("PlugIns/*.app"))
-if not embedded: raise SystemExit("Watch companion missing from iOS app bundle")
-print("Found embedded Watch app",embedded)
+import os
+import plistlib
+import zipfile
+
+root = Path("Build/Build/Products/Release-iphoneos/WristReader.app")
+watch = root / "Watch" / "WristReaderWatch.app"
+if not root.is_dir() or list(root.glob("Watch/*.app")) != [watch] or list(root.glob("PlugIns/*.app")):
+    raise SystemExit("Expected exactly Watch/WristReaderWatch.app, no misplaced PlugIns/*.app")
+
+def info(path):
+    config = plistlib.loads((path / "Info.plist").read_bytes())
+    executable = path / config["CFBundleExecutable"]
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise SystemExit(f"Missing or non-executable binary in {path}")
+    return config
+
+ios, companion = info(root), info(watch)
+if not (companion.get("WKApplication") and
+        companion.get("WKCompanionAppBundleIdentifier") == ios["CFBundleIdentifier"] and
+        companion["CFBundleIdentifier"].startswith(ios["CFBundleIdentifier"] + ".") and
+        all(ios[key] == companion[key] for key in ("CFBundleVersion", "CFBundleShortVersionString"))):
+    raise SystemExit("Invalid Watch app relationship or build versions")
 with zipfile.ZipFile("WristReader-unsigned.ipa","w",compression=zipfile.ZIP_DEFLATED) as z:
-    for file in root.rglob("*"):
-        if file.is_file():
-            z.write(file,Path("Payload")/root.name/file.relative_to(root))
-print("Packaged unsigned IPA; both nested bundles need signing as applicable.")
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            z.write(path, Path("Payload") / root.name / path.relative_to(root))
+print("Exported unsigned IPA for separate nested and host signing")

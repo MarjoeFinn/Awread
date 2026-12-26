@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 import Foundation
 import ZIPFoundation
 @testable import WristReader
@@ -76,5 +77,132 @@ final class ReaderTests: XCTestCase {
         let book = Book(title:"测试",format:.epub,chapters:[.init(title:"",blocks:[.prose("正文"),.image("a")])],assets:["a":Data([1,2,3])])
         let copy = try JSONDecoder().decode(Book.self,from:JSONEncoder().encode(book)).validated()
         XCTAssertEqual(book,copy)
+    }
+
+    func testOldBookmarkAndSliceRoundTrip() throws {
+        let old = Data(#"{"chapter":0,"block":0,"offsetUTF16":0,"pdfPage":7}"#.utf8)
+        var position = try JSONDecoder().decode(ReadingPosition.self,from:old)
+        XCTAssertNil(position.pdfSlice)
+        XCTAssertEqual(position.pdfPage,7)
+        position.pdfSlice = 2
+        let saved = try JSONEncoder().encode(position)
+        XCTAssertEqual(try JSONDecoder().decode(ReadingPosition.self,from:saved),position)
+    }
+
+    func testStripCoverageWithoutBlankRow() throws {
+        var gray = [UInt8](repeating:255,count:100*260)
+        for y in 10..<250 {
+            for x in 15..<85 { gray[y*100+x] = 12 }
+        }
+        let layout = PaperLayout(width:100,height:260,gray:gray,aspect:1)
+        XCTAssertEqual(layout.content,CGRect(x:12,y:7,width:76,height:246))
+        XCTAssertEqual(layout.strips.first?.minY,layout.content.minY)
+        XCTAssertEqual(layout.strips.last?.maxY,layout.content.maxY)
+        XCTAssertGreaterThan(layout.strips.count,2)
+        for (a,b) in zip(layout.strips,layout.strips.dropFirst()) {
+            XCTAssertLessThan(b.minY,a.maxY)
+            XCTAssertGreaterThan(b.minY,a.minY)
+            XCTAssertEqual(b.width,layout.content.width)
+        }
+        let blank = PaperLayout(width:100,height:260,gray:Array(repeating:255,count:26000),aspect:1)
+        XCTAssertEqual(blank.strips,[CGRect(x:0,y:0,width:100,height:260)])
+    }
+
+    func testPDFPageAndStripTraversal() throws {
+        let bounds = CGRect(x:0,y:0,width:180,height:400)
+        let data = UIGraphicsPDFRenderer(bounds:bounds).pdfData { renderer in
+            for _ in 0..<2 {
+                renderer.beginPage()
+                let ctx = renderer.cgContext
+                ctx.setFillColor(CGColor(gray:0,alpha:1))
+                for y in stride(from:20,through:340,by:20) {
+                    ctx.fill(CGRect(x:20,y:y,width:135,height:8))
+                }
+            }
+        }
+        let book = Book(title:"扫描",format:.pdf,pdf:data,pdfPageCount:2)
+        let size = CGSize(width:181,height:182)
+        let engine = PageEngine(book:book,settings:ReaderSettings(),size:size,scale:2,originalPDF:false)
+        var page = engine.page(at:ReadingPosition())
+        XCTAssertNil(page.previous)
+        XCTAssertNotNil(page.image)
+        XCTAssertEqual(page.next?.pdfSlice,1)
+        XCTAssertLessThan(try XCTUnwrap(page.image).width,try XCTUnwrap(page.original).width)
+        var seen = Set<ReadingPosition>()
+        while let next = page.next {
+            guard seen.insert(page.position).inserted else { return XCTFail("Loop in slices") }
+            let other = engine.page(at:next)
+            let previous = try XCTUnwrap(other.previous)
+            XCTAssertEqual(engine.page(at:previous).position,page.position)
+            page = other
+        }
+        XCTAssertEqual(page.position.pdfPage,1)
+        let full = PageEngine(book:book,settings:ReaderSettings(),size:size,scale:2,originalPDF:true)
+        XCTAssertEqual(full.page(at:ReadingPosition()).next?.pdfPage,1)
+    }
+
+    func testTextTurnAcrossChaptersAndBack() throws {
+        let source = String(repeating:"连续翻页👩🏽‍💻。",count:90)
+        let book = Book(title:"跨章",format:.epub,chapters:[
+            .init(title:"第一章",text:source),.init(title:"第二章",text:"结尾")])
+        let engine = PageEngine(book:book,settings:ReaderSettings(),size:CGSize(width:175,height:180),scale:2,originalPDF:false)
+        var page = engine.page(at:ReadingPosition())
+        XCTAssertNil(page.previous)
+        var reconstructed = page.label
+        while let next = page.next {
+            let other = engine.page(at:next)
+            let back = try XCTUnwrap(other.previous)
+            XCTAssertEqual(engine.page(at:back).position,page.position)
+            page = other
+            reconstructed += page.label
+            if reconstructed.count > source.count + 2 { return XCTFail("Loop in text") }
+        }
+        XCTAssertEqual(reconstructed,source + "结尾")
+        XCTAssertEqual(page.position.chapter,1)
+    }
+
+    func testOCRLineJoining() {
+        XCTAssertEqual(PDFText.joined(["第一", " 行。", "  ", "hello", "world"]), "第一行。\nhello world")
+    }
+
+    @MainActor
+    func testRapidTurnsResumeAndStop() async throws {
+        let chapters = (0..<12).map { BookChapter(title:String($0),text:"正文 \($0)") }
+        let book = Book(title:"连续翻页",chapters:chapters)
+        defer { UserDefaults.standard.removeObject(forKey:"reading.position." + book.id.uuidString) }
+        let session = ReadingSession(book:book)
+        let size = CGSize(width:175,height:180)
+        session.layout(size:size,style:ReaderSettings(),scale:2,original:false)
+        for _ in 0..<500 {
+            if session.page != nil { break }
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        XCTAssertEqual(session.page?.position.chapter,0)
+        for _ in 0..<8 { session.turn(1) }
+        for _ in 0..<500 {
+            if session.page?.position.chapter == 8 { break }
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        XCTAssertEqual(session.page?.position.chapter,8)
+        session.stop()
+        session.turn(1)
+        XCTAssertEqual(Positions.load(book).chapter,8)
+        XCTAssertEqual(session.page?.position.chapter,8)
+    }
+
+    func testOneTurnPerCrownGesture() {
+        var gate = CrownPageGate()
+        let forward = [0.2,0.6,1.0,3.2,7.1,22.0,21.4,19.0]
+        XCTAssertEqual(forward.compactMap { gate.update(to:$0,enabled:true) },[1])
+        gate.reset(at:19)
+        let reverse = [18.9,17.9,14.2,12.0,13.5]
+        XCTAssertEqual(reverse.compactMap { gate.update(to:$0,enabled:true) },[-1])
+        gate.reset(at:13.5)
+        XCTAssertNil(gate.update(to:13.8,enabled:true))
+        gate.reset(at:13.8)
+        XCTAssertNil(gate.update(to:22,enabled:false))
+        XCTAssertNil(gate.update(to:25,enabled:true))
+        gate.reset(at:25)
+        XCTAssertEqual(gate.update(to:26,enabled:true),1)
     }
 }

@@ -15,12 +15,31 @@ struct WatchHome: View {
     @AppStorage("reader.lastBook") private var lastBook = ""
     @State private var error: String?
 
+    @State private var selected: BookSummary?
+
     var body: some View {
+        Group {
+            if let selected {
+                BookReaderLoader(summary:selected,link:link,exit:{ self.selected = nil })
+                    .id(selected.id)
+            } else {
+                shelf
+            }
+        }
+        .onChange(of:link.receivedRevision) { _,_ in library.reload() }
+    }
+
+    private func open(_ book: BookSummary) {
+        lastBook = book.id.uuidString
+        selected = book
+    }
+
+    private var shelf: some View {
         NavigationStack {
             List {
                 if let previous = library.books.first(where: { $0.id.uuidString == lastBook }) {
                     Section("继续阅读") {
-                        NavigationLink { BookReaderLoader(summary:previous,link:link) } label: { Label(previous.title,systemImage:"bookmark.fill").lineLimit(2) }
+                        Button { open(previous) } label: { Label(previous.title,systemImage:"bookmark.fill").lineLimit(2) }
                     }
                 }
                 Section("腕上书架") {
@@ -32,9 +51,7 @@ struct WatchHome: View {
                         }.frame(maxWidth:.infinity).padding(.vertical,12)
                     }
                     ForEach(library.books) { book in
-                        NavigationLink {
-                            BookReaderLoader(summary:book,link:link).onAppear { lastBook = book.id.uuidString }
-                        } label: {
+                        Button { open(book) } label: {
                             VStack(alignment:.leading,spacing:2) {
                                 Text(book.title).lineLimit(2)
                                 Text(book.format.rawValue.uppercased()).font(.caption2).foregroundStyle(.secondary)
@@ -44,7 +61,6 @@ struct WatchHome: View {
                     }
                 }
             }.navigationTitle("腕阅")
-            .onChange(of:link.receivedRevision) { _,_ in library.reload() }
             .onChange(of:link.error) { _,value in if let value { error = value; link.error = nil } }
             .onChange(of:library.error) { _,value in if let value { error = value; library.error = nil } }
             .alert("提示",isPresented:Binding(get:{error != nil},set:{if !$0 {error=nil}})) {
@@ -57,14 +73,21 @@ struct WatchHome: View {
 struct BookReaderLoader: View {
     let summary: BookSummary
     @ObservedObject var link:WatchLink
+    let exit: () -> Void
     @State private var book:Book?
     @State private var error:String?
     var body:some View {
         Group {
-            if let book { ReaderView(book:book,link:link) }
-            else if let error { Text(error).font(.caption) }
-            else { ProgressView("打开书籍") }
+            if let book { ReaderView(book:book,link:link,exit:exit) }
+            else {
+                VStack {
+                    if let error { Text(error).font(.caption) }
+                    else { ProgressView("打开书籍") }
+                    Button("返回书架",action:exit)
+                }
+            }
         }.task(id:summary.id) {
+            guard book == nil else { return }
             do {
                 let loaded = try await Task.detached(priority:.userInitiated) { try BookFiles.read(BookFiles.url(summary.id)) }.value
                 book=loaded
@@ -73,210 +96,247 @@ struct BookReaderLoader: View {
     }
 }
 
+private struct ReaderLayout: Equatable {
+    let size: CGSize
+    let style: ReaderSettings
+    let scale: CGFloat
+    let original: Bool
+}
+
 struct ReaderView: View {
     let book: Book
     @ObservedObject var link: WatchLink
-    @State private var pos: ReadingPosition
-    @State private var pager: TextPager?
-    @State private var visual: CGImage?
-    @State private var visualID = ""
-    @State private var detail: MediaPayload?
-    @State private var menu = false
-    @State private var crown = 0.0
-    @FocusState private var crownFocused: Bool
+    let exit: () -> Void
+    @StateObject private var session: ReadingSession
+    @Environment(\.displayScale) private var scale
     @Environment(\.scenePhase) private var phase
-    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+    @State private var crown = 0.0
+    @State private var crownGate = CrownPageGate()
+    @State private var menu = false
+    @State private var zoom = false
+    @State private var leaving = false
+    @State private var pendingJump: ReadingPosition?
+    @State private var openZoom = false
+    @AppStorage("reader.immersive") private var immersive = false
+    @AppStorage("pdf.showOriginal") private var original = false
 
-    init(book:Book, link:WatchLink) {
-        self.book = book; self.link = link
-        _pos = State(initialValue:Positions.load(book))
+    init(book: Book, link: WatchLink, exit: @escaping () -> Void) {
+        self.book = book
+        self.link = link
+        self.exit = exit
+        _session = StateObject(wrappedValue: ReadingSession(book:book))
     }
 
-    private var settings: ReaderSettings { link.settings }
     private var background: Color {
-        let c = settings.theme.background; return Color(red:c.0,green:c.1,blue:c.2)
+        let c = link.settings.theme.background
+        return Color(red:c.0,green:c.1,blue:c.2)
     }
-    private var foreground: Color {
-        let c = settings.theme.foreground; return Color(red:c.0,green:c.1,blue:c.2)
-    }
-    private var currentBlock: BookBlock? {
-        guard book.format != .pdf, book.chapters.indices.contains(pos.chapter),book.chapters[pos.chapter].blocks.indices.contains(pos.block) else { return nil }
-        return book.chapters[pos.chapter].blocks[pos.block]
-    }
-    private var currentPage: Int { pager?.pageIndex(offset:pos.offsetUTF16) ?? 0 }
-    private var isImagePage: Bool { book.format == .pdf || currentBlock?.kind == .image }
-    private var progressText: String {
-        if book.format == .pdf { return "\(pos.pdfPage+1)/\(book.pdfPageCount)" }
-        let progress = Int((Double(pos.chapter)+Double(pos.block)/Double(max(1,book.chapters[pos.chapter].blocks.count)))/Double(book.chapters.count)*100)
-        return "\(progress)% · \(currentPage+1)/\(pager?.ranges.count ?? 1)"
-    }
-    private var canNext: Bool {
-        if book.format == .pdf { return pos.pdfPage+1 < book.pdfPageCount }
-        return (pager.map { currentPage+1 < $0.ranges.count } ?? false) ||
-               pos.block+1 < book.chapters[pos.chapter].blocks.count || pos.chapter+1 < book.chapters.count
-    }
-    private var canPrevious: Bool {
-        if book.format == .pdf { return pos.pdfPage>0 }
-        return currentPage>0 || pos.block>0 || pos.chapter>0
-    }
-    var body: some View {
-        VStack(spacing: 2) {
-            GeometryReader { proxy in
-                ZStack {
-                    background
-                    if isImagePage {
-                        if let visual {
-                            Button { detail = MediaPayload(image:visual,label:book.format == .pdf ? "PDF 第 \(pos.pdfPage+1) 页" : "小说插图") } label: {
-                                Image(decorative:visual,scale:1,orientation:.up)
-                                    .resizable().aspectRatio(contentMode:.fit)
-                                    .frame(maxWidth:.infinity,maxHeight:.infinity)
-                            }.buttonStyle(.plain).accessibilityLabel("全屏查看并放大")
-                        } else {
-                            Text("正在读取图片…").font(.caption2).foregroundStyle(foreground)
-                        }
-                    } else if let pager, let rendered = pager.render(currentPage) {
-                        Image(decorative:rendered,scale:2,orientation:.up)
-                            .resizable().interpolation(.high)
-                            .frame(width:pager.size.width,height:pager.size.height)
-                            .accessibilityLabel(pager.pageText(currentPage))
-                    } else { Text("正在排版…").foregroundStyle(foreground).font(.caption2) }
-                }
-                .frame(maxWidth:.infinity,maxHeight:.infinity)
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance:20).onEnded { value in
-                    if abs(value.translation.width)>abs(value.translation.height) {
-                        if value.translation.width < -20 { move(1,in:proxy.size) }
-                        else if value.translation.width > 20 { move(-1,in:proxy.size) }
-                    }
-                })
-                .onAppear { refresh(proxy.size); crownFocused = true }
-                .onChange(of:proxy.size) { _,new in refresh(new) }
-                .onChange(of:settings) { _,_ in refresh(proxy.size) }
-                .onChange(of:pos) { _,_ in refresh(proxy.size); save() }
-                .onChange(of:crown) { old,new in
-                    guard settings.crownPageTurn else { return }
-                    if new>old { move(1,in:proxy.size) } else if new<old { move(-1,in:proxy.size) }
-                }
-                .onReceive(NotificationCenter.default.publisher(for: .readerNextPage)) { _ in move(1,in:proxy.size) }
-                .onReceive(NotificationCenter.default.publisher(for: .readerPreviousPage)) { _ in move(-1,in:proxy.size) }
-            }
-            HStack(spacing:9) {
-                Button { NotificationCenter.default.post(name:.readerPreviousPage,object:nil) } label: {
-                    Image(systemName:"chevron.left").font(.system(size:14,weight:.medium))
-                }.buttonStyle(.plain).disabled(!canPrevious).accessibilityLabel("上一页")
-                Spacer(minLength:1)
-                Button { menu = true } label: {
-                    HStack(spacing:3) {
-                        if settings.showProgress { Text(progressText).font(.system(size:10)).monospacedDigit() }
-                        Image(systemName:"list.bullet").font(.system(size:12))
-                    }
-                }.buttonStyle(.plain).accessibilityLabel("目录及阅读位置")
-                Spacer(minLength:1)
-                Button { NotificationCenter.default.post(name:.readerNextPage,object:nil) } label: {
-                    Image(systemName:"chevron.right").font(.system(size:14,weight:.medium))
-                }.buttonStyle(.plain).disabled(!canNext)
-                    .handGestureShortcut(.primaryAction,isEnabled:settings.doubleTap && canNext)
-                    .accessibilityLabel("下一页")
-            }.foregroundStyle(foreground).padding(.horizontal,9).padding(.vertical,3)
-        }
-        .background(background)
-        .navigationBarBackButtonHidden(true)
-        .focusable(true).focused($crownFocused)
-        .digitalCrownRotation($crown,from:-100000,through:100000,by:1,sensitivity:.low,isContinuous:true,isHapticFeedbackEnabled:true)
-        .sheet(item:$detail,onDismiss:{ crownFocused=true }) { ImageZoomView(payload:$0) }
-        .sheet(isPresented:$menu,onDismiss:{ crownFocused=true }) {
-            DirectoryView(book:book,position:pos,onSelect:{ p in pos=p; menu=false },onExit:{ menu=false; dismiss() })
-        }
-        .onChange(of:phase) { _,new in if new != .active { save() } }
-        .onDisappear { save() }
+    private var ink: Color {
+        let c = link.settings.theme.foreground
+        return Color(red:c.0,green:c.1,blue:c.2)
     }
 
-    private func save() { Positions.save(pos,bookID:book.id); UserDefaults.standard.set(book.id.uuidString,forKey:"reader.lastBook") }
+    private func back() {
+        session.stop()
+        exit()
+    }
 
-    private func refresh(_ size:CGSize) {
-        if book.format == .pdf {
-            let id = "pdf-\(pos.pdfPage)"
-            if id != visualID {
-                visualID = id
-                visual = book.pdf.flatMap { Media.pdf($0,pageIndex:pos.pdfPage) }
-            }
-            pager = nil
-        } else if let block = currentBlock {
-            if block.kind == .image {
-                let id = block.assetID ?? ""
-                if id != visualID { visualID = id; visual = book.assets[id].flatMap { Media.decode($0) } }
-                pager = nil
+    private func turn(_ direction: Int) {
+        guard !menu, !zoom, !leaving, phase == .active else { return }
+        session.turn(direction)
+    }
+
+    private func content(_ size: CGSize) -> some View {
+        let top: CGFloat = immersive ? 24 : max(27,ceil(size.height*0.115))
+        let bottom: CGFloat = immersive ? 10 : max(12,ceil(size.height*0.065))
+        let inset: CGFloat = book.format == .pdf ? 3 : (immersive ? 2 : 4)
+        let area = CGSize(width:max(1,size.width-2*inset),height:max(1,size.height-top-bottom))
+        let spec = ReaderLayout(size:area,style:link.settings,scale:scale,original:book.format == .pdf && original)
+        return ZStack(alignment:.top) {
+            background
+            pageImage(area)
+                .frame(width:area.width,height:area.height)
+                .padding(.top,top)
+            controls
+                .padding(.top,top)
+                .highPriorityGesture(swipe)
+            if !immersive { header }
+        }
+        .frame(width:size.width,height:size.height)
+        .onChange(of:spec,initial:true) { _,value in
+            session.layout(size:value.size,style:value.style,scale:value.scale,original:value.original)
+        }
+    }
+
+    @ViewBuilder private func pageImage(_ area: CGSize) -> some View {
+        if let frame = session.page {
+            if let image = frame.image {
+                if frame.original == nil {
+                    // Keep Core Text at native pixel size, including the configured margins.
+                    Image(decorative:image,scale:scale,orientation:.up)
+                        .accessibilityLabel(Text(frame.label))
+                } else {
+                    Image(decorative:image,scale:scale,orientation:.up)
+                        .resizable().interpolation(.high).scaledToFit()
+                        .frame(width:area.width,height:area.height)
+                        .accessibilityLabel(Text(frame.label))
+                }
             } else {
-                visual = nil; visualID = ""
-                let expected = CGSize(width:max(20,size.width-2*settings.margin),height:max(24,size.height-2*settings.margin))
-                if pager == nil || pager.map { $0.text as String } != block.text || pager?.settings != settings || pager?.size != expected {
-                    pager = TextPager(block.text,size:size,settings:settings)
+                Text("无法显示此页，点中央打开目录").font(.caption2).foregroundStyle(ink)
+            }
+        } else {
+            ProgressView().tint(ink)
+        }
+    }
+
+    private var doubleTapEnabled: Bool {
+        link.settings.doubleTap && !menu && !zoom && !leaving && session.page?.next != nil
+    }
+
+    private var header: some View {
+        HStack(spacing:0) {
+            Button(action:back) {
+                Image(systemName:"chevron.backward").font(.system(size:13,weight:.bold))
+                    .frame(width:34,height:27).contentShape(Rectangle())
+            }.accessibilityLabel("返回书架")
+            Button { menu = true } label: {
+                HStack(spacing:3) {
+                    Image(systemName:"list.bullet").font(.system(size:10,weight:.medium))
+                    if link.settings.showProgress, let frame = session.page {
+                        Text(frame.progress).monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
+                    }
+                }.font(.system(size:10)).frame(maxWidth:.infinity,minHeight:27)
+                    .contentShape(Rectangle())
+            }.accessibilityLabel("目录和阅读设置")
+            // Keep the system gesture highlight off the text while the header is visible.
+            Button { turn(1) } label: {
+                Image(systemName:"chevron.forward").font(.system(size:11,weight:.semibold))
+                    .frame(width:22,height:27).contentShape(Rectangle())
+            }
+            .handGestureShortcut(.primaryAction,isEnabled:doubleTapEnabled)
+            .accessibilityLabel("下一屏")
+        }
+        .buttonStyle(.plain).foregroundStyle(ink)
+        .padding(.leading,13).padding(.trailing,60)
+    }
+
+    private var swipe: some Gesture {
+        DragGesture(minimumDistance:18).onEnded { v in
+            let dx = v.translation.width
+            guard abs(dx) > abs(v.translation.height), abs(dx) >= 20 else { return }
+            if dx > 32 && v.startLocation.x <= 16 { back() }
+            else { turn(dx < 0 ? 1 : -1) }
+        }
+    }
+
+    private func zone() -> some View {
+        Color.clear.frame(maxWidth:.infinity,maxHeight:.infinity).contentShape(Rectangle())
+    }
+
+    private var controls: some View {
+        HStack(spacing:0) {
+            Button { turn(-1) } label: { zone() }
+                .accessibilityLabel("上一屏")
+            Button { menu = true } label: { zone() }
+                .accessibilityLabel("目录和阅读设置")
+            Button { turn(1) } label: { zone() }
+                .handGestureShortcut(.primaryAction,isEnabled:immersive && doubleTapEnabled)
+                .accessibilityLabel("下一屏")
+        }.buttonStyle(InstantPress())
+    }
+
+    // Consume the binding directly so a deferred onChange cannot fire after onIdle.
+    private var crownInput: Binding<Double> {
+        Binding(get: { crown }, set: { value in
+            crown = value
+            let enabled = link.settings.crownPageTurn && focused && phase == .active
+                && !menu && !zoom && !leaving && session.page != nil
+            if let direction = crownGate.update(to:value,enabled:enabled) {
+                turn(direction)
+            }
+        })
+    }
+
+    private func closeMenu() {
+        if leaving { back(); return }
+        if let p = pendingJump { session.jump(p); pendingJump = nil }
+        if openZoom { openZoom = false; zoom = true; return }
+        crownGate.reset(at:crown)
+        focused = true
+    }
+
+    var body: some View {
+        GeometryReader { proxy in content(proxy.size) }
+            .ignoresSafeArea(.container)
+            .focusable(true).focused($focused)
+            .digitalCrownRotation(crownInput, onIdle: { crownGate.reset(at:crown) })
+            .onAppear { crownGate.reset(at:crown); focused = true }
+            .onChange(of:focused) { _,_ in crownGate.reset(at:crown) }
+            .sheet(isPresented:$menu,onDismiss:closeMenu) {
+                ReaderMenu(book:book,frame:session.page,original:$original,immersive:$immersive,
+                    select:{ pendingJump = $0; menu = false },
+                    close:{ menu = false },
+                    showImage:{ openZoom = true; menu = false },
+                    shelf:{ leaving = true; menu = false })
+            }
+            .sheet(isPresented:$zoom,onDismiss:{ crownGate.reset(at:crown); focused = true }) {
+                if let frame = session.page, let image = frame.original {
+                    ImageZoomView(image:image,label:frame.label)
                 }
             }
-        }
-    }
-
-    private func move(_ direction:Int,in size:CGSize) {
-        if direction>0 && !canNext || direction<0 && !canPrevious { return }
-        var next = pos
-        if book.format == .pdf { next.pdfPage += direction; pos=next; return }
-        if let pager {
-            let target = currentPage+direction
-            if pager.ranges.indices.contains(target) {
-                next.offsetUTF16 = pager.ranges[target].location; pos=next; return
+            .onChange(of:phase) { _,new in
+                crownGate.reset(at:crown)
+                if new != .active { session.flush() }
             }
-        }
-        if direction>0 {
-            if next.block+1 < book.chapters[next.chapter].blocks.count { next.block += 1 }
-            else if next.chapter+1 < book.chapters.count { next.chapter += 1; next.block = 0 }
-            else { return }
-            next.offsetUTF16 = 0
-        } else {
-            if next.block>0 { next.block -= 1 }
-            else if next.chapter>0 { next.chapter -= 1; next.block = book.chapters[next.chapter].blocks.count-1 }
-            else { return }
-            let block = book.chapters[next.chapter].blocks[next.block]
-            if block.kind == .text {
-                let previous = TextPager(block.text,size:size,settings:settings)
-                next.offsetUTF16 = previous.ranges.last?.location ?? 0
-            } else { next.offsetUTF16=0 }
-        }
-        pos=next
+            .onDisappear { session.flush() }
     }
 }
 
-private extension Notification.Name {
-    static let readerNextPage = Notification.Name("wristreader.next")
-    static let readerPreviousPage = Notification.Name("wristreader.previous")
+private struct InstantPress: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
 
-struct DirectoryView: View {
+private struct ReaderMenu: View {
     let book: Book
-    let position: ReadingPosition
-    let onSelect: (ReadingPosition)->Void
-    let onExit: ()->Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var pdfPage = 1
+    let frame: ReaderPage?
+    @Binding var original: Bool
+    @Binding var immersive: Bool
+    let select: (ReadingPosition) -> Void
+    let close: () -> Void
+    let showImage: () -> Void
+    let shelf: () -> Void
+    @State private var page = 1
+
     var body: some View {
         List {
-            Button("返回阅读") { dismiss() }
-            Button(role:.cancel) { onExit() } label: { Label("返回书架",systemImage:"books.vertical") }
+            Button(action:shelf) { Label("返回书架",systemImage:"books.vertical") }
+            if frame?.original != nil {
+                Button(action:showImage) { Label("放大原图",systemImage:"plus.magnifyingglass") }
+            }
+            Button(action:close) { Text("继续阅读 " + (frame?.progress ?? "")) }
+            Toggle("沉浸阅读",isOn:$immersive)
+            Text("隐藏工具栏后，点中央打开菜单，从左边缘向右滑回书架。")
+                .font(.caption2).foregroundStyle(.secondary)
             if book.format == .pdf {
-                Section("跳转 PDF 页面") {
-                    Stepper("第 \(pdfPage) 页",value:$pdfPage,in:1...max(1,book.pdfPageCount))
-                    Button("跳转") { var p=position;p.pdfPage=pdfPage-1;onSelect(p) }
-                }
+                Toggle("显示原始整页",isOn:$original)
+                Text(original ? "保留原始边距和整页版式" : "自动裁边，按屏宽分段翻阅")
+                    .font(.caption2).foregroundStyle(.secondary)
+                Stepper("第 \(page) 页",value:$page,in:1...max(1,book.pdfPageCount))
+                Button("跳转") { select(ReadingPosition(pdfPage:page-1)) }
             } else {
                 Section("目录") {
                     ForEach(book.chapters.indices,id:\.self) { i in
-                        Button {
-                            var p=position;p.chapter=i;p.block=0;p.offsetUTF16=0;onSelect(p)
-                        } label: {
-                            HStack { Text(book.chapters[i].title.isEmpty ? "第 \(i+1) 章/段" : book.chapters[i].title).lineLimit(2); Spacer(); if i==position.chapter { Image(systemName:"checkmark") } }
+                        Button { select(ReadingPosition(chapter:i)) } label: {
+                            HStack {
+                                Text(book.chapters[i].title.isEmpty ? "第 \(i+1) 章/段" : book.chapters[i].title)
+                                    .lineLimit(2)
+                                if i == frame?.position.chapter { Image(systemName:"checkmark") }
+                            }
                         }
                     }
                 }
             }
-        }.onAppear { pdfPage = position.pdfPage+1 }
+        }.onAppear { page = (frame?.position.pdfPage ?? 0)+1 }
     }
 }

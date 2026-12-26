@@ -64,11 +64,12 @@ extension Book {
     }
 }
 
-struct ReadingPosition: Codable, Equatable {
+struct ReadingPosition: Codable, Hashable {
     var chapter = 0
     var block = 0
     var offsetUTF16 = 0
     var pdfPage = 0
+    var pdfSlice: Int? = nil  // Missing in v1 bookmarks.
 }
 
 enum ReaderError: LocalizedError {

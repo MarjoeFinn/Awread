@@ -57,9 +57,14 @@ struct PhoneHome: View {
                                 Text(info(book)).font(.caption).foregroundStyle(.secondary)
                                 Button { sync(book) } label: { Label("发送到手表", systemImage: "applewatch.radiowaves.left.and.right") }
                                     .buttonStyle(.bordered)
+                                if book.format == .pdf {
+                                    Button { reflow(book) } label: {
+                                        Label("生成手表文字版", systemImage:"text.viewfinder")
+                                    }.buttonStyle(.bordered).disabled(busy)
+                                }
                             }
                             .swipeActions {
-                                Button(role: .destructive) { library.remove(book) } label: { Label("从手机删除", systemImage: "trash") }
+                                Button(role: .destructive) { library.remove(book) } label: { Label("从手机删除", systemImage: "trash") }.disabled(busy)
                             }
                         }
                     }
@@ -87,12 +92,12 @@ struct PhoneHome: View {
                     Section("手表操作") {
                         Toggle("双指互点 / 双捏合：下一页", isOn: $config.doubleTap)
                         Toggle("表冠翻页", isOn: $config.crownPageTurn)
-                        Toggle("显示底部进度", isOn: $config.showProgress)
+                        Toggle("显示顶部进度", isOn: $config.showProgress)
                         Button("立即同步设置") { link.updateSettings(config) }
                         Button("恢复默认") { config = ReaderSettings() }
                     }
                     Section {
-                        Text("字号等设置仅用于可重排的 TXT 与 EPUB 正文；PDF 保留固定版式。手表未安装指定字体时，会使用系统字体回退。")
+                        Text("点手表左上角回书架，点中央看目录。PDF 默认裁边并按屏宽分段。手机书架可生成独立文字版，扫描页使用本机识别，可能有错字或遗漏，原版会保留。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
@@ -117,6 +122,27 @@ struct PhoneHome: View {
         VStack(alignment: .leading) {
             HStack { Text(label); Spacer(); Text(String(format: step == 1 ? "%.0f" : "%.1f", value.wrappedValue)).monospacedDigit().foregroundStyle(.secondary) }
             Slider(value: value, in: range, step: step)
+        }
+    }
+
+    private func reflow(_ summary: BookSummary) {
+        busy = true
+        status = "正在生成文字版…"
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let copy = try await Task.detached(priority:.userInitiated) {
+                    try PDFText.reflow(summary) { index,total in
+                        DispatchQueue.main.async { status = "本机识别 \(index)/\(total) 页" }
+                    }
+                }.value
+                _ = try library.add(copy)
+                status = "文字版已生成，原 PDF 已保留。"
+                sync(copy.summary)
+            } catch {
+                status = "未能生成文字版，原 PDF 已保留。"
+                self.error = error.localizedDescription
+            }
         }
     }
 
