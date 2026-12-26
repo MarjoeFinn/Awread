@@ -175,12 +175,23 @@ struct ReaderView: View {
         let area = window.size
         let spec = ReaderLayout(size:area,style:link.settings.layoutStyle,scale:scale,original:book.format == .pdf && original,immersive:immersive)
         return ZStack(alignment:.top) {
-            (book.format == .pdf && immersive ? Color.white : background).ignoresSafeArea()
+            (book.format == .pdf && (immersive || usePaperImage) ? Color.white : background).ignoresSafeArea()
+            if let wallpaper = link.settings.wallpaper, let image = link.wallpaperImage {
+                Image(decorative:image,scale:1,orientation:.up)
+                    .resizable().scaledToFill()
+                    .frame(width:size.width,height:size.height).clipped()
+                    .opacity(wallpaper.opacity)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
             pageImage(area)
                 .frame(width:area.width,height:area.height)
+                .blendMode(usePaperImage ? .multiply : .normal)
                 .padding(.top,window.top)
                 .padding(.bottom,window.bottom)
                 .transaction { $0.disablesAnimations = true; $0.animation = nil }
+            if doubleTapEnabled {
+                HandPageScroll(size:size) { turn(1) }
+            }
             Color.clear.contentShape(Rectangle())
                 .gesture(SpatialTapGesture().onEnded { event in
                     switch ReaderTapZone.hit(event.location,in:size) {
@@ -195,18 +206,6 @@ struct ReaderView: View {
                 .accessibilityAction(named:Text("目录和阅读设置")) { menu = true }
                 .accessibilityAction(named:Text("下一屏")) { turn(1) }
                 .accessibilityAction(named:Text("上一屏")) { turn(-1) }
-            // A stable, on-screen part of the next-page touch zone owns the shortcut.
-            // Keep the page image outside the pressed/highlighted control.
-            Button { turn(1) } label: {
-                Color.clear.frame(width:18,height:18).contentShape(Circle())
-            }
-            .buttonStyle(PageActionStyle())
-            .clipShape(Circle())
-            .focusEffectDisabled()
-            .accessibilityLabel("下一屏")
-            .handGestureShortcut(.primaryAction,isEnabled:doubleTapEnabled)
-            .simultaneousGesture(swipe)
-            .position(x:size.width*0.78,y:size.height*0.78)
             if !immersive { header }
             if immersive && !menu && !zoom {
                 FullScreenClockPreference()
@@ -238,6 +237,10 @@ struct ReaderView: View {
         } else {
             ProgressView().tint(ink)
         }
+    }
+
+    private var usePaperImage: Bool {
+        book.format == .pdf && link.wallpaperImage != nil && (link.settings.wallpaper?.opacity ?? 0) > 0
     }
 
     private var doubleTapEnabled: Bool {
@@ -340,8 +343,57 @@ struct FullScreenClockPreference: View {
     }
 }
 
-private struct PageActionStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { configuration.label }
+// The native hand gesture scrolls this transparent view. The page itself
+// stays fixed. Keep the same receiver across turns, including cache misses.
+private struct HandPageScroll: View {
+    let size: CGSize
+    let advance: () -> Void
+    @State private var gate = HandScrollGate()
+    @State private var needsRewind = false
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical,showsIndicators:false) {
+                Color.clear.frame(width:size.width,height:size.height * 64).id("start")
+            }
+            .frame(width:size.width,height:size.height)
+            .tint(.clear)
+            .scrollInputBehavior(.enabled,for:.handGestureShortcut)
+            .focusable(false)
+            .onScrollGeometryChange(for:CGFloat.self) { geometry in
+                geometry.contentOffset.y + geometry.contentInsets.top
+            } action: { _,y in
+                if gate.move(to:y,time:ProcessInfo.processInfo.systemUptime) {
+                    var instant = Transaction(animation:nil)
+                    instant.disablesAnimations = true
+                    withTransaction(instant) { advance() }
+                }
+                if y > 32 * size.height { needsRewind = true }
+            }
+            .onScrollPhaseChange { _,phase,context in
+                guard phase == .idle else { return }
+                let g = context.geometry
+                gate.settle(at:g.contentOffset.y + g.contentInsets.top)
+                if needsRewind { rewind(proxy) }
+            }
+            .task(id:needsRewind) {
+                // Recovery for a missing idle event. No delay in the page turn path.
+                guard needsRewind else { return }
+                do { try await Task.sleep(nanoseconds:900_000_000) } catch { return }
+                if needsRewind { rewind(proxy) }
+            }
+            .readerInputWithoutIndicators()
+        }
+    }
+
+    private func rewind(_ proxy: ScrollViewProxy) {
+        var instant = Transaction(animation:nil)
+        instant.disablesAnimations = true
+        withTransaction(instant) {
+            needsRewind = false
+            proxy.scrollTo("start",anchor:.top)
+        }
+    }
 }
 
 private struct WatchControls: View {

@@ -72,7 +72,16 @@ struct PDFWindow {
     }
 }
 
+struct ReadingWallpaper: Codable, Equatable {
+    static let byteLimit = 40 * 1024
+    let id: UUID
+    let jpeg: Data
+    let transparency: Double
+    var opacity: Double { 1 - min(1,max(0,transparency)) }
+}
+
 struct ReaderSettings: Codable, Equatable {
+    var wallpaper: ReadingWallpaper?
     var font: ReaderFont = .system
     var fontSize: Double = 17
     var lineSpacing: Double = 2
@@ -132,6 +141,7 @@ struct ReaderSettings: Codable, Equatable {
 
     var layoutStyle: Self {
         var copy = self
+        copy.wallpaper = nil
         copy.travel = nil
         copy.travelEdited = nil
         copy.topInset = nil

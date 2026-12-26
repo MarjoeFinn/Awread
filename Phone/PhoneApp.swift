@@ -86,6 +86,23 @@ struct PhoneHome: View {
                         Picker("对齐", selection: config.alignment) { ForEach(ReaderAlignment.allCases) { Text($0.rawValue).tag($0) } }
                         Picker("主题", selection: config.theme) { ForEach(ReaderTheme.allCases) { Text($0.rawValue).tag($0) } }
                     }
+                    Section("阅读背景") {
+                        NavigationLink {
+                            WallpaperEditor(link:link)
+                        } label: {
+                            HStack {
+                                Label("自定义背景图片",systemImage:"photo")
+                                Spacer()
+                                if let wallpaper = link.settings.wallpaper, let image = link.wallpaperImage {
+                                    Text("透明度 \(Int((wallpaper.transparency*100).rounded()))%")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Image(decorative:image,scale:1,orientation:.up)
+                                        .resizable().scaledToFill().frame(width:30,height:36)
+                                        .clipShape(RoundedRectangle(cornerRadius:7))
+                                }
+                            }
+                        }
+                    }
                     Section("PDF 圆角保护") {
                         control("上方留边（点）",value:config.pdfTop,range:PDFWindow.limits,step:1)
                         control("下方留边（点）",value:config.pdfBottom,range:PDFWindow.limits,step:1)
