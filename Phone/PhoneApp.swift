@@ -18,7 +18,9 @@ struct PhoneHome: View {
     @State private var encoding = TXTEncoding.automatic
     @State private var status: String?
     @State private var error: String?
-    @State private var config = ReaderSettings.load()
+    private var config: Binding<ReaderSettings> {
+        Binding(get:{ link.settings },set:{ link.updateSettings($0) })
+    }
 
     private var bookTypes: [UTType] {
         [.plainText, .pdf, UTType(filenameExtension: "epub") ?? .data]
@@ -57,11 +59,6 @@ struct PhoneHome: View {
                                 Text(info(book)).font(.caption).foregroundStyle(.secondary)
                                 Button { sync(book) } label: { Label("发送到手表", systemImage: "applewatch.radiowaves.left.and.right") }
                                     .buttonStyle(.bordered)
-                                if book.format == .pdf {
-                                    Button { reflow(book) } label: {
-                                        Label("生成手表文字版", systemImage:"text.viewfinder")
-                                    }.buttonStyle(.bordered).disabled(busy)
-                                }
                             }
                             .swipeActions {
                                 Button(role: .destructive) { library.remove(book) } label: { Label("从手机删除", systemImage: "trash") }.disabled(busy)
@@ -77,37 +74,41 @@ struct PhoneHome: View {
             NavigationStack {
                 Form {
                     Section("阅读排版") {
-                        Picker("字体", selection: $config.font) {
+                        Picker("字体", selection: config.font) {
                             ForEach(ReaderFont.allCases) { Text($0.rawValue).tag($0) }
                         }
-                        control("字号", value: $config.fontSize, range: 11...28, step: 1)
-                        control("行距", value: $config.lineSpacing, range: 0...12, step: 1)
-                        control("段距", value: $config.paragraphSpacing, range: 0...18, step: 1)
-                        control("字距", value: $config.characterSpacing, range: 0...3, step: 0.5)
-                        control("页边距", value: $config.margin, range: 0...16, step: 1)
-                        Toggle("粗体", isOn: $config.bold)
-                        Picker("对齐", selection: $config.alignment) { ForEach(ReaderAlignment.allCases) { Text($0.rawValue).tag($0) } }
-                        Picker("主题", selection: $config.theme) { ForEach(ReaderTheme.allCases) { Text($0.rawValue).tag($0) } }
+                        control("字号", value: config.fontSize, range: 11...28, step: 1)
+                        control("行距", value: config.lineSpacing, range: 0...12, step: 1)
+                        control("段距", value: config.paragraphSpacing, range: 0...18, step: 1)
+                        control("字距", value: config.characterSpacing, range: 0...3, step: 0.5)
+                        control("页边距", value: config.margin, range: 0...16, step: 1)
+                        Toggle("粗体", isOn: config.bold)
+                        Picker("对齐", selection: config.alignment) { ForEach(ReaderAlignment.allCases) { Text($0.rawValue).tag($0) } }
+                        Picker("主题", selection: config.theme) { ForEach(ReaderTheme.allCases) { Text($0.rawValue).tag($0) } }
                     }
-                    Section("手表操作") {
-                        Toggle("双指互点 / 双捏合：下一页", isOn: $config.doubleTap)
-                        Toggle("表冠翻页", isOn: $config.crownPageTurn)
-                        if config.crownPageTurn {
-                            control("每屏表冠行程",value:$config.crownTravel,range:1...64,step:1)
-                            Text("值越大，翻一屏需要转得越远。手表阅读菜单可直接转动表冠校准，或选「跟随手机」。")
+                    Section("PDF 圆角保护") {
+                        control("上方留边（点）",value:config.pdfTop,range:PDFWindow.limits,step:1)
+                        control("下方留边（点）",value:config.pdfBottom,range:PDFWindow.limits,step:1)
+                        Text("上下可分开调节，设为 0 可贴边显示。自动裁边模式会按可用高度重新分屏。").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Section("全局翻页设置") {
+                        Toggle("双指互点 / 双捏合：下一页", isOn: config.doubleTap)
+                        Toggle("表冠翻页", isOn: config.crownPageTurn)
+                        if link.settings.crownPageTurn {
+                            CrownEntry(travel:config.crownTravel)
+                            Text("每转过这段行程翻一屏，所有书共用。也可在手表书架的全局设置中转动校准。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
-                        Toggle("显示顶部进度", isOn: $config.showProgress)
-                        Button("立即同步设置") { link.updateSettings(config) }
-                        Button("恢复默认") { config = ReaderSettings() }
+                        Toggle("显示顶部进度", isOn: config.showProgress)
+                        Button("立即同步设置") { link.updateSettings(link.settings) }
+                        Button("恢复默认") { link.updateSettings(ReaderSettings()) }
                     }
                     Section {
-                        Text("点手表屏幕上方三分之一打开菜单，从左边缘右滑回书架。PDF 默认裁边并按屏宽分段。手机书架可生成独立文字版，扫描页使用本机识别，可能有错字或遗漏，原版会保留。")
+                        Text("点手表屏幕上方三分之一打开菜单，从左边缘右滑回书架。PDF 默认裁边并按屏宽分段。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
                 .navigationTitle("阅读设置")
-                .onChange(of: config) { _, value in link.updateSettings(value) }
             }
             .tabItem { Label("设置", systemImage: "slider.horizontal.3") }
         }
@@ -127,27 +128,6 @@ struct PhoneHome: View {
         VStack(alignment: .leading) {
             HStack { Text(label); Spacer(); Text(String(format: step == 1 ? "%.0f" : "%.1f", value.wrappedValue)).monospacedDigit().foregroundStyle(.secondary) }
             Slider(value: value, in: range, step: step)
-        }
-    }
-
-    private func reflow(_ summary: BookSummary) {
-        busy = true
-        status = "正在生成文字版…"
-        Task { @MainActor in
-            defer { busy = false }
-            do {
-                let copy = try await Task.detached(priority:.userInitiated) {
-                    try PDFText.reflow(summary) { index,total in
-                        DispatchQueue.main.async { status = "本机识别 \(index)/\(total) 页" }
-                    }
-                }.value
-                _ = try library.add(copy)
-                status = "文字版已生成，原 PDF 已保留。"
-                sync(copy.summary)
-            } catch {
-                status = "未能生成文字版，原 PDF 已保留。"
-                self.error = error.localizedDescription
-            }
         }
     }
 
@@ -177,6 +157,39 @@ struct PhoneHome: View {
                 if !failures.isEmpty { error = failures.joined(separator: "\n") }
                 busy = false
             }
+        }
+    }
+}
+
+private struct CrownEntry: View {
+    @Binding var travel: Double
+    @State private var edit = ""
+    @State private var editing = false
+
+    private var input: Double? {
+        guard let value = Double(edit.replacingOccurrences(of:",",with:".")),
+              CrownTravel.accepts(value) else { return nil }
+        return value
+    }
+
+    var body: some View {
+        Button {
+            edit = String(format:"%.2f",travel)
+            editing = true
+        } label: {
+            HStack {
+                Text("每屏表冠行程")
+                Spacer()
+                Text(String(format:"%.2f",travel)).monospacedDigit()
+                Image(systemName:"pencil")
+            }
+        }
+        .alert("每屏表冠行程",isPresented:$editing) {
+            TextField("输入数值",text:$edit).keyboardType(.decimalPad)
+            Button("取消",role:.cancel) {}
+            Button("保存") { if let value = input { travel = value } }.disabled(input == nil)
+        } message: {
+            Text("最小 0.25，支持小数。数值越大，每屏要转得越远。")
         }
     }
 }
