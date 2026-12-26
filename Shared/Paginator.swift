@@ -2,9 +2,79 @@ import Foundation
 import CoreText
 import CoreGraphics
 
+/// Format a display copy only. Bookmarks stay in the original UTF-16 coordinate
+/// space even when whitespace is removed or a conversion changes text length.
+struct DisplayProse {
+    let string: String
+    private let spans: [(display: Int, source: Int, sourceLength: Int, length: Int)]
+
+    init(_ input: String, style: ReaderSettings) {
+        let original = input as NSString
+        var output = ""
+        var map: [(Int,Int,Int,Int)] = []
+        var position = 0, cursor = 0
+        var previous: String?
+        var blank = false
+        var separator = NSRange(location:0,length:0)
+        let spaces = CharacterSet.whitespaces.union(CharacterSet(charactersIn:"\u{FEFF}\u{200B}"))
+        func append(_ text: String, from range: NSRange) {
+            let length = text.utf16.count
+            guard length > 0 else { return }
+            map.append((position,range.location,range.length,length))
+            position += length
+            output += text
+        }
+        while cursor < original.length {
+            var start = cursor, end = cursor, stop = cursor
+            original.getLineStart(&start,end:&end,contentsEnd:&stop,for:NSRange(location:cursor,length:0))
+            guard end > cursor else { break }
+            cursor = end
+            let body = NSRange(location:start,length:stop-start)
+            let content = original.rangeOfCharacter(from:spaces.inverted,options:[],range:body)
+            if content.location == NSNotFound && style.paragraphFlow != .source {
+                blank = true
+                continue
+            }
+            let first = content.location == NSNotFound ? stop : content.location
+            let from = style.firstLine == .source ? start : first
+            let range = NSRange(location:from,length:stop-from)
+            let line = original.substring(with:range)
+            let join = style.paragraphFlow == .reflow && !blank && first == start
+                && Self.han(previous?.unicodeScalars.last) && Self.han(line.unicodeScalars.first)
+            if separator.length > 0 && !join {
+                append(original.substring(with:separator),from:separator)
+            }
+            append(style.hanScript.convert(line),from:range)
+            previous = line
+            separator = NSRange(location:stop,length:end-stop)
+            blank = false
+        }
+        if separator.length > 0 { append(original.substring(with:separator),from:separator) }
+        string = output
+        spans = map
+    }
+
+    private static func han(_ scalar: Unicode.Scalar?) -> Bool {
+        guard let value = scalar?.value else { return false }
+        return (0x3400...0x9fff).contains(value) || (0x20000...0x323af).contains(value)
+    }
+
+    func sourceOffset(_ display: Int) -> Int {
+        guard display > 0, !spans.isEmpty else { return 0 }
+        var lo = 0, hi = spans.count
+        while lo < hi {
+            let mid = (lo+hi)/2
+            if spans[mid].display <= display { lo = mid+1 } else { hi = mid }
+        }
+        let span = spans[max(0,lo-1)]
+        return span.source + min(span.length,display-span.display) * span.sourceLength / span.length
+    }
+}
+
 struct TextPager {
     let text: NSString
     let ranges: [NSRange]
+    let sourceStarts: [Int]
     private let framesetter: CTFramesetter
     private let path: CGPath
     private let fullScreen: Bool
@@ -12,7 +82,9 @@ struct TextPager {
     let size: CGSize
     let settings: ReaderSettings
 
-    init(_ string: String, size: CGSize, settings: ReaderSettings, rounded: Bool = false) {
+    init(_ source: String, size: CGSize, settings: ReaderSettings, rounded: Bool = false) {
+        let prose = DisplayProse(source,style:settings)
+        let string = prose.string
         self.fullScreen = rounded
         self.canvasWidth = max(20,size.width)
         self.text = string as NSString
@@ -26,13 +98,19 @@ struct TextPager {
         let fg = settings.theme.foreground
         var alignment: CTTextAlignment = settings.alignment == .justified ? .justified : .left
         var line: CGFloat = settings.lineSpacing, para: CGFloat = settings.paragraphSpacing
-        let style = withUnsafePointer(to: &alignment) { a in
-            withUnsafePointer(to: &line) { l in
-                withUnsafePointer(to: &para) { p in
-                    let specs = [CTParagraphStyleSetting(spec: .alignment,valueSize: MemoryLayout<CTTextAlignment>.size,value: a),
-                                 CTParagraphStyleSetting(spec: .lineSpacingAdjustment,valueSize: MemoryLayout<CGFloat>.size,value: l),
-                                 CTParagraphStyleSetting(spec: .paragraphSpacing,valueSize: MemoryLayout<CGFloat>.size,value: p)]
-                    return CTParagraphStyleCreate(specs, specs.count)
+        let cornerWidth = rounded ? size.width * 0.41 : 0
+        let usable = size.width - max(cornerWidth,settings.margin*2)
+        var indent = min(settings.firstLine.count * fontSize,max(0,usable - 2*fontSize))
+        let style = withUnsafePointer(to: &indent) { ind in
+            withUnsafePointer(to: &alignment) { a in
+                withUnsafePointer(to: &line) { l in
+                    withUnsafePointer(to: &para) { p in
+                        let specs = [CTParagraphStyleSetting(spec:.firstLineHeadIndent,valueSize:MemoryLayout<CGFloat>.size,value:ind),
+                                     CTParagraphStyleSetting(spec: .alignment,valueSize: MemoryLayout<CTTextAlignment>.size,value: a),
+                                     CTParagraphStyleSetting(spec: .lineSpacingAdjustment,valueSize: MemoryLayout<CGFloat>.size,value: l),
+                                     CTParagraphStyleSetting(spec: .paragraphSpacing,valueSize: MemoryLayout<CGFloat>.size,value: p)]
+                        return CTParagraphStyleCreate(specs, specs.count)
+                    }
                 }
             }
         }
@@ -81,14 +159,16 @@ struct TextPager {
             if end <= start { end = NSMaxRange(ns.rangeOfComposedCharacterSequence(at:start)) }
             pages.append(NSRange(location:start,length:end-start)); start = end
         }
-        self.ranges = pages.isEmpty ? [NSRange(location:0,length:0)] : pages
+        if pages.isEmpty { pages.append(NSRange(location:0,length:0)) }
+        self.ranges = pages
+        self.sourceStarts = pages.map { prose.sourceOffset($0.location) }
     }
 
     func pageIndex(offset: Int) -> Int {
         var lo = 0, hi = ranges.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if ranges[mid].location <= offset { lo = mid + 1 } else { hi = mid }
+            if sourceStarts[mid] <= offset { lo = mid + 1 } else { hi = mid }
         }
         return max(0, lo - 1)
     }
@@ -144,7 +224,18 @@ struct TextPager {
             // same transform. Only the baseline and horizontal origin change.
             ctx.saveGState()
             ctx.textMatrix = .identity
-            ctx.textPosition = CGPoint(x:(origins[i].x*scale).rounded()/scale,y:baseline)
+            // The contour may have narrowed the penultimate line before the
+            // vertical fill pass. Align it with the body if it clears the corner.
+            var x = origins[i].x
+            if i != first && i != last && settings.firstLine == .flush && settings.alignment == .left {
+                let inset = min(baseline + ink[i].minY-origins[i].y,
+                                size.height-(baseline + ink[i].maxY-origins[i].y))
+                let radius = canvasWidth * 0.205
+                let depth = max(0,radius-max(0,inset))
+                let safe = max(0,radius-sqrt(max(0,radius*radius-depth*depth))-settings.margin)
+                x = min(x,safe)
+            }
+            ctx.textPosition = CGPoint(x:(x*scale).rounded()/scale,y:baseline)
             CTLineDraw(lines[i],ctx)
             ctx.restoreGState()
         }

@@ -235,6 +235,87 @@ final class ReaderTests: XCTestCase {
         }
     }
 
+    func testZoomDismissalRearmsNativeScrolling() {
+        var panel = ReaderPanel()
+        for cycle in 1...40 {
+            panel.present()
+            XCTAssertTrue(panel.blocksInput)
+            panel.showImage()
+            XCTAssertTrue(panel.zooming)
+            XCTAssertTrue(panel.isPresented)
+            panel.isPresented = false
+            XCTAssertTrue(panel.blocksInput)
+            panel.didDismiss()
+            XCTAssertFalse(panel.zooming)
+            XCTAssertEqual(panel.revision,cycle)
+            XCTAssertTrue(PageShortcut.enabled(preference:true,active:true,obstructed:panel.blocksInput,hasNext:true))
+            var gate = HandScrollGate()
+            XCTAssertTrue(gate.move(to:2,time:1))
+            XCTAssertFalse(gate.move(to:35,time:1.05))
+        }
+    }
+
+    func testLegacyPinchPreferenceAndSharedProseSettings() throws {
+        var old = ReaderSettings()
+        old.doubleTap = false
+        let restored = try JSONDecoder().decode(ReaderSettings.self,from:JSONEncoder().encode(old))
+        XCTAssertEqual(restored.pinchMode,.off)
+        var watch = restored
+        watch.pinchMode = .once
+        watch.markEdits(from:restored,at:10)
+        XCTAssertEqual(watch.layoutStyle,restored.layoutStyle)
+        var phone = restored
+        phone.hanScript = .simplified
+        phone.paragraphFlow = .reflow
+        phone.firstLine = .two
+        phone.markEdits(from:restored,at:11)
+        phone.mergeNewerControls(from:watch)
+        watch.mergeNewerControls(from:phone)
+        XCTAssertEqual(watch.pinchMode,.once)
+        XCTAssertFalse(watch.doubleTap)
+        XCTAssertEqual(phone,watch)
+        XCTAssertEqual(try JSONDecoder().decode(ReaderSettings.self,from:JSONEncoder().encode(watch)),watch)
+        XCTAssertEqual(ReaderSettings().pinchMode,.twice)
+    }
+
+    func testChineseParagraphModesAndOriginalPositions() {
+        let original = "　　這句話似乎成了\n契機。\n\n\t　「聽說那位老師。」\n  A  B 👩🏽‍💻"
+        var settings = ReaderSettings()
+        let tidy = DisplayProse(original,style:settings)
+        XCTAssertEqual(tidy.string,"這句話似乎成了\n契機。\n「聽說那位老師。」\nA  B 👩🏽‍💻")
+        settings.paragraphFlow = .reflow
+        settings.hanScript = .simplified
+        let formatted = DisplayProse(original,style:settings)
+        XCTAssertEqual(formatted.string,"这句话似乎成了契机。\n「听说那位老师。」\nA  B 👩🏽‍💻")
+        let before = (original as NSString).range(of:"聽").location
+        let after = (formatted.string as NSString).range(of:"听").location
+        XCTAssertEqual(formatted.sourceOffset(after),before)
+        XCTAssertEqual(HanScript.traditional.convert("读书时间"),"讀書時間")
+        XCTAssertEqual(DisplayProse("第一段\n　第二段\n\n第三段\n「甲」\n英文 A\nB",style:settings).string,
+                       "第一段\n第二段\n第三段\n「甲」\n英文 A\nB")
+        settings.firstLine = .source
+        settings.paragraphFlow = .source
+        settings.hanScript = .source
+        XCTAssertEqual(DisplayProse(original,style:settings).string,original)
+    }
+
+    func testReflowBookmarksAndRoundTrip() {
+        let original = String(repeating:"　　還能節省時間。\n\n\t讀書與生活。👩🏽‍💻\n",count:60)
+        let size = CGSize(width:187,height:223)
+        for mode in FirstLine.allCases {
+            var style = ReaderSettings()
+            style.firstLine = mode
+            style.hanScript = .simplified
+            let pager = TextPager(original,size:size,settings:style,rounded:true)
+            XCTAssertGreaterThan(pager.ranges.count,1)
+            XCTAssertEqual(pager.ranges.indices.map { pager.pageText($0) }.joined(),DisplayProse(original,style:style).string)
+            for i in pager.ranges.indices {
+                XCTAssertEqual(pager.pageIndex(offset:pager.sourceStarts[i]),i)
+                if i > 0 { XCTAssertGreaterThan(pager.sourceStarts[i],pager.sourceStarts[i-1]) }
+            }
+        }
+    }
+
     func testHandTurnFiresAtStartOnly() {
         var gate = HandScrollGate()
         XCTAssertFalse(gate.move(to:0,time:0))

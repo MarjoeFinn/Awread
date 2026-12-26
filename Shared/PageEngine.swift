@@ -92,9 +92,9 @@ final class PageEngine {
             }
             index = pager.pageIndex(offset:p.offsetUTF16)
             count = pager.ranges.count
-            p.offsetUTF16 = pager.ranges[index].location
-            if index > 0 { previous = p; previous?.offsetUTF16 = pager.ranges[index-1].location }
-            if index+1 < count { next = p; next?.offsetUTF16 = pager.ranges[index+1].location }
+            p.offsetUTF16 = pager.sourceStarts[index]
+            if index > 0 { previous = p; previous?.offsetUTF16 = pager.sourceStarts[index-1] }
+            if index+1 < count { next = p; next?.offsetUTF16 = pager.sourceStarts[index+1] }
             label = pager.pageText(index)
             image = pager.render(index,scale:scale)
         }

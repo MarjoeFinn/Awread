@@ -48,7 +48,7 @@ struct WatchHome: View {
                 }
                 NavigationLink {
                     List {
-                        WatchControls(link:link,showPDF:true)
+                        WatchControls(link:link,showPDF:true,global:true)
                     }.navigationTitle("全局设置")
                 } label: {
                     Label("全局设置",systemImage:"slider.horizontal.3")
@@ -136,11 +136,9 @@ struct ReaderView: View {
     @State private var crown = 0.0
     @State private var crownGate = CrownPageGate()
     private var crownTravel: Double { link.settings.crownTravel }
-    @State private var menu = false
-    @State private var zoom = false
+    @State private var panel = ReaderPanel()
     @State private var leaving = false
     @State private var pendingJump: ReadingPosition?
-    @State private var openZoom = false
     @AppStorage("reader.fullScreen") private var immersive = true
     @AppStorage("pdf.showOriginal") private var original = false
 
@@ -166,7 +164,7 @@ struct ReaderView: View {
     }
 
     private func turn(_ direction: Int) {
-        guard !menu, !zoom, !leaving, phase == .active else { return }
+        guard !panel.blocksInput, !leaving, phase == .active else { return }
         session.turn(direction)
     }
 
@@ -186,28 +184,30 @@ struct ReaderView: View {
             pageImage(area)
                 .frame(width:area.width,height:area.height)
                 .blendMode(usePaperImage ? .multiply : .normal)
+                .accessibilityHidden(singlePinchEnabled)
                 .padding(.top,window.top)
                 .padding(.bottom,window.bottom)
                 .transaction { $0.disablesAnimations = true; $0.animation = nil }
             if doubleTapEnabled {
                 HandPageScroll(size:size) { turn(1) }
+                    .id(panel.revision)
             }
             Color.clear.contentShape(Rectangle())
                 .gesture(SpatialTapGesture().onEnded { event in
                     switch ReaderTapZone.hit(event.location,in:size) {
-                    case .menu: menu = true
+                    case .menu: showMenu()
                     case .previous: turn(-1)
                     case .next: turn(1)
                     }
                 })
                 .highPriorityGesture(swipe)
                 .accessibilityElement()
-                .accessibilityLabel("翻页和菜单")
-                .accessibilityAction(named:Text("目录和阅读设置")) { menu = true }
+                .modifier(ReadingAction(single:singlePinchEnabled) { turn(1) })
+                .accessibilityAction(named:Text("目录和阅读设置")) { showMenu() }
                 .accessibilityAction(named:Text("下一屏")) { turn(1) }
                 .accessibilityAction(named:Text("上一屏")) { turn(-1) }
             if !immersive { header }
-            if immersive && !menu && !zoom {
+            if immersive && !panel.blocksInput {
                 FullScreenClockPreference()
             }
         }
@@ -243,9 +243,14 @@ struct ReaderView: View {
         book.format == .pdf && link.wallpaperImage != nil && (link.settings.wallpaper?.opacity ?? 0) > 0
     }
 
+    private var singlePinchEnabled: Bool {
+        PageShortcut.enabled(preference:link.settings.pinchMode == .once,active:phase == .active,
+                             obstructed:panel.blocksInput || leaving,hasNext:session.page?.next != nil)
+    }
+
     private var doubleTapEnabled: Bool {
-        PageShortcut.enabled(preference:link.settings.doubleTap,active:phase == .active,
-                             obstructed:menu || zoom || leaving,hasNext:session.page?.next != nil)
+        PageShortcut.enabled(preference:link.settings.pinchMode == .twice,active:phase == .active,
+                             obstructed:panel.blocksInput || leaving,hasNext:session.page?.next != nil)
     }
 
     private var header: some View {
@@ -254,7 +259,7 @@ struct ReaderView: View {
                 Image(systemName:"chevron.backward").font(.system(size:13,weight:.bold))
                     .frame(width:34,height:27).contentShape(Rectangle())
             }.accessibilityLabel("返回书架")
-            Button { menu = true } label: {
+            Button { showMenu() } label: {
                 HStack(spacing:3) {
                     Image(systemName:"list.bullet").font(.system(size:10,weight:.medium))
                     if link.settings.showProgress, let frame = session.page {
@@ -286,24 +291,28 @@ struct ReaderView: View {
         Binding(get: { crown }, set: { value in
             crown = value
             let enabled = link.settings.crownPageTurn && focused && phase == .active
-                && !menu && !zoom && !leaving && session.page != nil
+                && !panel.blocksInput && !leaving && session.page != nil
             let steps = crownGate.update(to:value,enabled:enabled,travel:crownTravel)
             if steps != 0 { session.turnByCrown(steps) }
         })
     }
 
+    private func showMenu() {
+        focused = false
+        panel.present()
+    }
+
     private func closeMenu() {
+        panel.didDismiss()
         if leaving { back(); return }
         if let p = pendingJump { session.jump(p); pendingJump = nil }
-        if openZoom { openZoom = false; zoom = true; return }
         crownGate.reset(at:crown)
-        focused = true
     }
 
     var body: some View {
         GeometryReader { proxy in content(proxy.size) }
             .ignoresSafeArea(.container)
-            .focusable(true).focused($focused)
+            .focusable(!panel.blocksInput).focused($focused)
             .digitalCrownRotation(crownInput)
             // The Crown draws its own indicator on the focused view, independently
             // of any ScrollView underneath. Apply this *after* binding rotation.
@@ -311,25 +320,57 @@ struct ReaderView: View {
             .onAppear { crownGate.reset(at:crown); focused = true }
             .onChange(of:crownTravel) { _,_ in crownGate.reset(at:crown) }
             .onChange(of:focused) { _,_ in crownGate.reset(at:crown) }
-            .sheet(isPresented:$menu,onDismiss:closeMenu) {
-                ReaderMenu(book:book,frame:session.page,original:$original,immersive:$immersive,
-                    link:link,
-                    select:{ pendingJump = $0; menu = false },
-                    close:{ menu = false },
-                    showImage:{ openZoom = true; menu = false },
-                    shelf:{ leaving = true; menu = false })
-            }
-            .sheet(isPresented:$zoom,onDismiss:{ crownGate.reset(at:crown); focused = true }) {
-                if let frame = session.page, let image = frame.original {
+            .sheet(isPresented:$panel.isPresented,onDismiss:closeMenu) {
+                if panel.zooming, let frame = session.page, let image = frame.original {
                     ImageZoomView(image:image,label:frame.label)
+                } else {
+                    NavigationStack {
+                        ReaderMenu(book:book,frame:session.page,original:$original,immersive:$immersive,
+                            link:link,
+                            select:{ pendingJump = $0; panel.isPresented = false },
+                            close:{ panel.isPresented = false },
+                            showImage:{ panel.showImage() },
+                            shelf:{ leaving = true; panel.isPresented = false })
+                    }
+                }
+            }
+            .task(id:panel.revision) {
+                await Task.yield()
+                if !Task.isCancelled && phase == .active && !panel.blocksInput && !leaving {
+                    focused = true
                 }
             }
             .onChange(of:phase) { _,new in
                 crownGate.reset(at:crown)
                 if new != .active { session.flush() }
-                else if !menu && !zoom && !leaving { focused = true }
+                else if !panel.blocksInput && !leaving { focused = true }
             }
             .onDisappear { session.flush() }
+    }
+}
+
+/// AssistiveTouch maps the user's configured pinch to the focused element's
+/// default action. Normal double taps continue to use native scrolling.
+private struct ReadingAction: ViewModifier {
+    let single: Bool
+    let advance: () -> Void
+    @AccessibilityFocusState private var selected: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if single {
+            content
+                .accessibilityLabel("下一屏")
+                .accessibilityAddTraits(.isButton)
+                .accessibilitySortPriority(10)
+                .accessibilityAction(.default) { advance() }
+                .accessibilityFocused($selected)
+                .task {
+                    await Task.yield()
+                    if !Task.isCancelled { selected = true }
+                }
+        } else {
+            content.accessibilityLabel("翻页和菜单")
+        }
     }
 }
 
@@ -441,6 +482,7 @@ private struct WatchAdjustment: View {
 private struct WatchControls: View {
     @ObservedObject var link: WatchLink
     let showPDF: Bool
+    var global = false
     @State private var calibrating = false
     private var settings: Binding<ReaderSettings> {
         Binding(get:{ link.settings },set:{ link.updateSettings($0) })
@@ -455,6 +497,30 @@ private struct WatchControls: View {
     }
 
     var body: some View {
+        Section("捏合翻页") {
+            Picker("手势",selection:settings.pinchMode) {
+                ForEach(PinchMode.allCases) { mode in
+                    Text(mode == .once ? "互点一下" : mode.rawValue).tag(mode)
+                }
+            }.pickerStyle(.navigationLink)
+            if link.settings.pinchMode == .once {
+                Text("辅助触控中将互点一下设为轻点，并选中「下一屏」。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        if !showPDF || global {
+            Section("文字排版") {
+                Picker("段首",selection:settings.firstLine) {
+                    ForEach(FirstLine.allCases) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.navigationLink)
+                Picker("换行",selection:settings.paragraphFlow) {
+                    ForEach(ParagraphFlow.allCases) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.navigationLink)
+                Picker("繁简",selection:settings.hanScript) {
+                    ForEach(HanScript.allCases) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.navigationLink)
+            }
+        }
         if showPDF {
             Section("PDF 圆角保护") {
                 WatchAdjustment(name:"上方",unit:"点",value:inset(\.pdfTop),limits:PDFWindow.steps)
@@ -551,7 +617,7 @@ private struct ReaderMenu: View {
                     ForEach(book.chapters.indices,id:\.self) { i in
                         Button { select(ReadingPosition(chapter:i)) } label: {
                             HStack {
-                                Text(book.chapters[i].title.isEmpty ? "第 \(i+1) 章/段" : book.chapters[i].title)
+                                Text(book.chapters[i].title.isEmpty ? "第 \(i+1) 章/段" : link.settings.hanScript.convert(book.chapters[i].title))
                                     .lineLimit(2)
                                 if i == frame?.position.chapter { Image(systemName:"checkmark") }
                             }
