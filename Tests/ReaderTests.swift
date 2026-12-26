@@ -248,6 +248,32 @@ final class ReaderTests: XCTestCase {
         let pager = TextPager(content,size:CGSize(width:187,height:223),settings:ReaderSettings(),rounded:true)
         XCTAssertEqual(pager.ranges.indices.map { pager.pageText($0) }.joined(),content)
         XCTAssertGreaterThan(pager.ranges.count,1)
-        XCTAssertNotNil(pager.render(0))
+        XCTAssertEqual(pager.size.height,223)
+        XCTAssertEqual(pager.render(0)?.height,446)
+    }
+
+    func testEdgeToEdgePDFStrips() {
+        let gray = [UInt8](repeating:0,count:200*340)
+        let layout = PaperLayout(width:200,height:340,gray:gray,aspect:1.2,fullHeight:true)
+        XCTAssertEqual(layout.strips.map { $0.height },[240,240])
+        XCTAssertEqual(layout.strips.first?.minY,0)
+        XCTAssertEqual(layout.strips.last?.maxY,340)
+    }
+
+    func testFullScreenInkReachesTopAndBottom() throws {
+        var settings = ReaderSettings()
+        settings.margin = 12
+        let pager = TextPager(String(repeating:"满屏阅读",count:180),size:CGSize(width:187,height:223),
+                              settings:settings,rounded:true)
+        let image = try XCTUnwrap(pager.render(0))
+        let w = image.width, h = image.height
+        let gray = try XCTUnwrap(CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,
+                                           space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue))
+        gray.draw(image,in:CGRect(x:0,y:0,width:w,height:h))
+        let pixels = try XCTUnwrap(gray.data).assumingMemoryBound(to:UInt8.self)
+        withExtendedLifetime(gray) {
+            XCTAssertTrue((0..<(w*4)).contains { pixels[$0] > 30 })
+            XCTAssertTrue(((w*(h-4))..<(w*h)).contains { pixels[$0] > 30 })
+        }
     }
 }

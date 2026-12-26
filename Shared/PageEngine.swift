@@ -38,7 +38,7 @@ final class PageEngine {
            let provider = CGDataProvider(data: data as CFData) { document = CGPDFDocument(provider) }
         guard let page = document?.page(at: index+1),
               let image = PageRaster.pdf(page, maxPixels: 960) else { return nil }
-        let result = Paper(image, viewport: size, original: originalPDF)
+        let result = Paper(image, viewport: size, original: originalPDF, fullHeight: rounded)
         papers.append((index, result))
         if papers.count > 3 { papers.removeFirst() }
         return result

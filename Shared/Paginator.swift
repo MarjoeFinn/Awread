@@ -7,12 +7,14 @@ struct TextPager {
     let ranges: [NSRange]
     private let framesetter: CTFramesetter
     private let path: CGPath
+    private let fullScreen: Bool
     let size: CGSize
     let settings: ReaderSettings
 
     init(_ string: String, size: CGSize, settings: ReaderSettings, rounded: Bool = false) {
+        self.fullScreen = rounded
         self.text = string as NSString
-        self.size = CGSize(width: max(20,size.width-2*settings.margin),height: max(24,size.height-2*settings.margin))
+        self.size = CGSize(width: max(20,size.width-2*settings.margin),height: rounded ? max(24,size.height) : max(24,size.height-2*settings.margin))
         self.settings = settings
         let fontSize = CGFloat(settings.fontSize)
         let regular = settings.font.postScriptName.map { CTFontCreateWithName($0 as CFString,fontSize,nil) }
@@ -43,9 +45,26 @@ struct TextPager {
         self.framesetter = framesetter
         let bounds = CGRect(origin:.zero,size:self.size)
         let radius = min(bounds.width/4, max(0, size.width * 0.205 - settings.margin))
-        let path = rounded
-            ? CGPath(roundedRect:bounds,cornerWidth:radius,cornerHeight:radius,transform:nil)
-            : CGPath(rect:bounds,transform:nil)
+        let path: CGPath
+        if rounded {
+            // Reserve space horizontally for the first/last lines, never a top or bottom bar.
+            let w = bounds.width, h = bounds.height
+            let cap = min(h * 0.18, fontSize * 0.86)
+            let foot = min(h * 0.23,cap + fontSize + CGFloat(settings.lineSpacing))
+            let contour = CGMutablePath()
+            contour.addLines(between:[
+                CGPoint(x:radius,y:0),CGPoint(x:w-radius,y:0),
+                CGPoint(x:w-radius,y:foot),CGPoint(x:w,y:foot+cap*0.45),
+                CGPoint(x:w,y:h-1.5*cap),CGPoint(x:w-radius,y:h-cap),
+                CGPoint(x:w-radius,y:h),CGPoint(x:radius,y:h),
+                CGPoint(x:radius,y:h-cap),CGPoint(x:0,y:h-1.5*cap),
+                CGPoint(x:0,y:foot+cap*0.45),CGPoint(x:radius,y:foot)
+            ])
+            contour.closeSubpath()
+            path = contour
+        } else {
+            path = CGPath(rect:bounds,transform:nil)
+        }
         self.path = path
         let ns = string as NSString
         var start = 0, pages: [NSRange] = []
@@ -85,7 +104,36 @@ struct TextPager {
         ctx.setFillColor(CGColor(red:bg.0,green:bg.1,blue:bg.2,alpha:1)); ctx.fill(CGRect(origin:.zero,size:size))
         ctx.textMatrix = .identity
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location:range.location,length:range.length),path,nil)
-        CTFrameDraw(frame,ctx)
+        if fullScreen { drawFullHeight(frame, in:ctx, scale:scale) }
+        else { CTFrameDraw(frame,ctx) }
         return ctx.makeImage()
+    }
+
+    private func drawFullHeight(_ frame: CTFrame, in ctx: CGContext, scale: CGFloat) {
+        let lines = CTFrameGetLines(frame) as! [CTLine]
+        guard !lines.isEmpty else { return }
+        var origins = [CGPoint](repeating:.zero,count:lines.count)
+        CTFrameGetLineOrigins(frame,CFRange(location:0,length:0),&origins)
+        let ink = lines.indices.map { i in
+            CTLineGetBoundsWithOptions(lines[i],.useGlyphPathBounds)
+                .offsetBy(dx:origins[i].x,dy:origins[i].y)
+        }
+        let visible = lines.indices.filter { !ink[$0].isEmpty && ink[$0].height.isFinite }
+        guard let first = visible.first, let last = visible.last else {
+            CTFrameDraw(frame,ctx)
+            return
+        }
+        let top = ink[first].maxY, bottom = ink[last].minY
+        let moveTop = size.height - top
+        let moveBottom = -bottom
+        // Preserve a sparse final paragraph rather than stretching two lines across the display.
+        let fill = last > first && top-bottom >= size.height*0.68
+        for i in lines.indices {
+            let fraction = fill ? min(1,max(0,CGFloat(i-first)/CGFloat(last-first))) : 0
+            let shift = moveTop + (moveBottom-moveTop)*fraction
+            let baseline = ((origins[i].y + shift)*scale).rounded()/scale
+            ctx.textPosition = CGPoint(x:origins[i].x,y:baseline)
+            CTLineDraw(lines[i],ctx)
+        }
     }
 }

@@ -7,7 +7,7 @@ struct PaperLayout {
     let content: CGRect
     let strips: [CGRect]
 
-    init(width: Int, height: Int, gray: [UInt8], aspect: CGFloat) {
+    init(width: Int, height: Int, gray: [UInt8], aspect: CGFloat, fullHeight: Bool = false) {
         let full = CGRect(x: 0, y: 0, width: width, height: height)
         guard width > 0, height > 0, gray.count == width * height, aspect.isFinite, aspect > 0 else {
             content = full
@@ -32,10 +32,20 @@ struct PaperLayout {
             return
         }
         let pad = max(3, width / 90)
-        let x = max(0, left - pad), y = max(0, top - pad)
-        let w = min(width, right + pad + 1) - x, end = min(height, bottom + pad + 1)
+        let x = max(0, left - pad), y = fullHeight ? top : max(0, top - pad)
+        let w = min(width, right + pad + 1) - x, end = fullHeight ? bottom+1 : min(height, bottom + pad + 1)
         content = CGRect(x: x, y: y, width: w, height: end - y)
         let span = max(20, Int(CGFloat(w) * aspect))
+        if fullHeight && end-y > span {
+            // Use a full viewport for the last strip too. Overlap keeps text at each cut readable.
+            let distance = end-y-span
+            let stride = max(1,span-max(4,span/14))
+            let intervals = (distance+stride-1)/stride
+            strips = (0...intervals).map { index in
+                CGRect(x:x,y:y+distance*index/intervals,width:w,height:span)
+            }
+            return
+        }
         var slices = [CGRect]()
         var start = y
         while start < end {
@@ -64,7 +74,7 @@ struct Paper {
     let full: CGImage
     let slices: [CGRect]
 
-    init(_ image: CGImage, viewport: CGSize, original: Bool) {
+    init(_ image: CGImage, viewport: CGSize, original: Bool, fullHeight: Bool = false) {
         full = image
         let w = image.width, h = image.height
         let rect = CGRect(x: 0, y: 0, width: w, height: h)
@@ -76,7 +86,7 @@ struct Paper {
         let gray = withExtendedLifetime(context) {
             Array(UnsafeBufferPointer(start: pixels.assumingMemoryBound(to: UInt8.self), count: w*h))
         }
-        slices = PaperLayout(width: w, height: h, gray: gray, aspect: viewport.height/viewport.width).strips
+        slices = PaperLayout(width: w, height: h, gray: gray, aspect: viewport.height/viewport.width,fullHeight:fullHeight).strips
     }
 }
 
