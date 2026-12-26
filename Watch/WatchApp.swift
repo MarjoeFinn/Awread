@@ -149,11 +149,11 @@ struct ReaderView: View {
 
     private var background: Color {
         let c = link.settings.theme.background
-        return Color(red:c.0,green:c.1,blue:c.2)
+        return Color(.sRGB,red:c.0,green:c.1,blue:c.2)
     }
     private var ink: Color {
         let c = link.settings.theme.foreground
-        return Color(red:c.0,green:c.1,blue:c.2)
+        return Color(.sRGB,red:c.0,green:c.1,blue:c.2)
     }
 
     private func back() {
@@ -173,7 +173,7 @@ struct ReaderView: View {
         let area = CGSize(width:max(1,size.width-2*inset),height:max(1,size.height-top-bottom))
         let spec = ReaderLayout(size:area,style:link.settings.layoutStyle,scale:scale,original:book.format == .pdf && original,immersive:immersive)
         return ZStack(alignment:.top) {
-            background
+            background.ignoresSafeArea()
             pageImage(area)
                 .frame(width:area.width,height:area.height)
                 .padding(.top,top)
@@ -212,6 +212,7 @@ struct ReaderView: View {
                 if frame.original == nil {
                     // Keep Core Text at native pixel size, including the configured margins.
                     Image(decorative:image,scale:scale,orientation:.up)
+                        .interpolation(.none).fixedSize()
                         .accessibilityLabel(Text(frame.label))
                 } else {
                     Image(decorative:image,scale:scale,orientation:.up)
@@ -339,6 +340,7 @@ private struct HandPageScroll: View {
             Color.clear.frame(width:size.width,height:size.height * 2)
         }
         .frame(width:size.width,height:size.height)
+        .tint(.clear)
         .scrollInputBehavior(.enabled,for:.handGestureShortcut)
         .focusable(false)
         .onScrollGeometryChange(for:Bool.self) { geometry in

@@ -260,20 +260,64 @@ final class ReaderTests: XCTestCase {
         XCTAssertEqual(layout.strips.last?.maxY,340)
     }
 
+    private func alphaMask(_ image: CGImage) throws -> [UInt8] {
+        XCTAssertEqual(image.bitsPerPixel,32)
+        XCTAssertEqual(image.alphaInfo,.premultipliedLast)
+        let data = try XCTUnwrap(image.dataProvider?.data)
+        let pixels = try XCTUnwrap(CFDataGetBytePtr(data))
+        var mask = [UInt8]()
+        mask.reserveCapacity(image.width * image.height)
+        withExtendedLifetime(data) {
+            for y in 0..<image.height {
+                let row = y * image.bytesPerRow
+                for x in 0..<image.width { mask.append(pixels[row + x*4 + 3]) }
+            }
+        }
+        return mask
+    }
+
     func testFullScreenInkReachesTopAndBottom() throws {
         var settings = ReaderSettings()
         settings.margin = 12
         let pager = TextPager(String(repeating:"满屏阅读",count:180),size:CGSize(width:187,height:223),
                               settings:settings,rounded:true)
         let image = try XCTUnwrap(pager.render(0))
-        let w = image.width, h = image.height
-        let gray = try XCTUnwrap(CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,
-                                           space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue))
-        gray.draw(image,in:CGRect(x:0,y:0,width:w,height:h))
-        let pixels = try XCTUnwrap(gray.data).assumingMemoryBound(to:UInt8.self)
-        withExtendedLifetime(gray) {
-            XCTAssertTrue((0..<(w*4)).contains { pixels[$0] > 30 })
-            XCTAssertTrue(((w*(h-4))..<(w*h)).contains { pixels[$0] > 30 })
+        let mask = try alphaMask(image)
+        XCTAssertTrue(mask.prefix(image.width*4).contains { $0 > 30 })
+        XCTAssertTrue(mask.suffix(image.width*4).contains { $0 > 30 })
+    }
+
+    func testTransparentMarginsAndUniformLineHeight() throws {
+        for theme in [ReaderTheme.green, .parchment] {
+            var style = ReaderSettings()
+            style.margin = 10
+            style.theme = theme
+            let pager = TextPager(String(repeating:"田",count:450),size:CGSize(width:187,height:223),
+                                  settings:style,rounded:true)
+            for page in [0,1] {
+                let image = try XCTUnwrap(pager.render(page,scale:2))
+                let w = image.width, h = image.height
+                XCTAssertEqual(w,374)
+                XCTAssertEqual(h,446)
+                let mask = try alphaMask(image)
+                var heights = [Int]()
+                var height = 0
+                // The vertical strokes of 田 connect every row of a glyph.
+                // Measure rasterized ink, independent of the color of either theme.
+                for y in 0..<h {
+                    let row = mask[(y*w)..<((y+1)*w)]
+                    XCTAssertTrue(row.prefix(20).allSatisfy { $0 == 0 })
+                    XCTAssertTrue(row.suffix(20).allSatisfy { $0 == 0 })
+                    if row.contains(where:{ $0 > 32 }) { height += 1 }
+                    else if height > 0 { heights.append(height); height = 0 }
+                }
+                if height > 0 { heights.append(height) }
+                XCTAssertGreaterThanOrEqual(heights.count,4)
+                let shortest = try XCTUnwrap(heights.min())
+                let tallest = try XCTUnwrap(heights.max())
+                XCTAssertGreaterThan(shortest,18)
+                XCTAssertLessThanOrEqual(tallest-shortest,1,"\(theme) page \(page): \(heights)")
+            }
         }
     }
 }
