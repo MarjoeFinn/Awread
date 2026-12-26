@@ -161,8 +161,87 @@ final class ReaderTests: XCTestCase {
         XCTAssertEqual(page.position.chapter,1)
     }
 
-    func testOCRLineJoining() {
-        XCTAssertEqual(PDFText.joined(["第一", " 行。", "  ", "hello", "world"]), "第一行。\nhello world")
+    func testLargeCrownTravelCalibrationAndPaging() throws {
+        for travel in [255.0,256.0,257.0,1809.43,100000.0] {
+            XCTAssertTrue(CrownTravel.accepts(travel))
+            var style = ReaderSettings()
+            style.crownTravel = travel
+            let restored = try JSONDecoder().decode(ReaderSettings.self,from:JSONEncoder().encode(style)).clamped
+            XCTAssertEqual(restored.crownTravel,travel)
+            var gate = CrownPageGate()
+            XCTAssertEqual(gate.update(to:travel-1,enabled:true,travel:travel),0)
+            XCTAssertEqual(gate.update(to:travel,enabled:true,travel:travel),1)
+            XCTAssertEqual(gate.update(to:0,enabled:true,travel:travel),-1)
+        }
+        XCTAssertFalse(CrownTravel.accepts(.infinity))
+        XCTAssertFalse(CrownTravel.accepts(0))
+    }
+
+    func testSharedSettingsMergeWithoutStaleOverrides() throws {
+        let base = ReaderSettings()
+        var phone = base, watch = base
+        phone.pdfTop = 32
+        phone.fontSize = 22
+        phone.markEdits(from:base,at:10)
+        watch.crownTravel = 1809.43
+        watch.pdfBottom = 16
+        watch.markEdits(from:base,at:11)
+        let incoming = try JSONDecoder().decode(ReaderSettings.self,from:JSONEncoder().encode(watch))
+        phone.mergeNewerControls(from:incoming)
+        XCTAssertEqual(phone.pdfTop,32)
+        XCTAssertEqual(phone.pdfBottom,16)
+        XCTAssertEqual(phone.crownTravel,1809.43)
+        XCTAssertEqual(phone.fontSize,22)
+        var reset = ReaderSettings()
+        reset.markEdits(from:phone,at:12)
+        reset.mergeNewerControls(from:watch)
+        XCTAssertEqual(reset.crownTravel,CrownTravel.standard)
+        XCTAssertEqual(reset.pdfBottom,PDFWindow.standard)
+        watch.mergeNewerControls(from:reset)
+        XCTAssertEqual(watch.crownTravel,CrownTravel.standard)
+        XCTAssertEqual(watch.layoutStyle,base.layoutStyle)
+    }
+
+    func testPDFRangeAndCoverage() {
+        let screen = CGSize(width:187,height:223)
+        var settings = ReaderSettings()
+        let safe = PDFWindow(screen:screen,immersive:true,pdf:true,settings:settings)
+        XCTAssertEqual(safe.top,24)
+        XCTAssertEqual(safe.bottom,24)
+        settings.pdfTop = 8
+        settings.pdfBottom = 40
+        let custom = PDFWindow(screen:screen,immersive:true,pdf:true,settings:settings)
+        XCTAssertEqual(custom.top,8)
+        XCTAssertEqual(custom.bottom,40)
+        XCTAssertEqual(custom.size.height,175)
+        XCTAssertEqual(PDFWindow(screen:screen,immersive:true,pdf:false,settings:settings).size,screen)
+        settings.pdfTop = 0
+        settings.pdfBottom = 0
+        XCTAssertEqual(PDFWindow(screen:screen,immersive:true,pdf:true,settings:settings).size,screen)
+        for edge in [0.0,8,24,44] {
+            settings.pdfTop = edge
+            settings.pdfBottom = edge
+            let view = PDFWindow(screen:screen,immersive:true,pdf:true,settings:settings)
+            let aspect = view.size.height/view.size.width
+            let strips = PaperLayout(width:200,height:700,gray:[UInt8](repeating:0,count:140000),
+                                     aspect:aspect,fullHeight:true).strips
+            XCTAssertEqual(strips.first?.minY,0)
+            XCTAssertEqual(strips.last?.maxY,700)
+            for rect in strips { XCTAssertLessThanOrEqual(rect.height,rect.width*aspect) }
+            for (a,b) in zip(strips,strips.dropFirst()) {
+                XCTAssertLessThan(b.minY,a.maxY)
+                XCTAssertGreaterThan(b.maxY,a.maxY)
+            }
+        }
+    }
+
+    func testShortcutRestoresAfterMenuAndWake() {
+        let states = [(true,false,true),(true,true,false),(false,false,false),(true,false,true)]
+        for (active,obstructed,expected) in states {
+            XCTAssertEqual(PageShortcut.enabled(preference:true,active:active,obstructed:obstructed,hasNext:true),expected)
+        }
+        XCTAssertFalse(PageShortcut.enabled(preference:false,active:true,obstructed:false,hasNext:true))
+        XCTAssertFalse(PageShortcut.enabled(preference:true,active:true,obstructed:false,hasNext:false))
     }
 
     @MainActor

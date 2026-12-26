@@ -159,3 +159,9 @@ enum ReaderTapZone: Equatable {
         return point.x < size.width / 2 ? .previous : .next
     }
 }
+
+enum PageShortcut {
+    static func enabled(preference: Bool, active: Bool, obstructed: Bool, hasNext: Bool) -> Bool {
+        preference && active && !obstructed && hasNext
+    }
+}

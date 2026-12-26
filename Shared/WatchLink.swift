@@ -13,6 +13,18 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
 
     override init() {
         super.init()
+        #if os(watchOS)
+        let key = "reader.crownDistanceOverride"
+        let legacy = UserDefaults.standard.double(forKey:key)
+        if CrownTravel.accepts(legacy) {
+            var migrated = settings
+            migrated.crownTravel = legacy
+            migrated.markEdits(from:settings)
+            migrated.save()
+            settings = migrated
+            UserDefaults.standard.removeObject(forKey:key)
+        }
+        #endif
         session?.delegate = self
         session?.activate()
         if session == nil { state = "设备不支持 WatchConnectivity" }
@@ -30,26 +42,40 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
     }
 
     func updateSettings(_ value: ReaderSettings) {
-        let cleaned = value.clamped
+        var cleaned = value.clamped
+        cleaned.markEdits(from:settings)
         cleaned.save()
         settings = cleaned
-        #if os(iOS)
-        if let session, session.activationState == .activated {
-            do {
-                try session.updateApplicationContext(["settings": JSONEncoder().encode(cleaned)])
-            } catch { self.error = error.localizedDescription }
-        }
-        #endif
+        publishSettings()
     }
 
-    private func readSettings(_ context: [String: Any]) {
-        #if os(watchOS)
-        guard let data = context["settings"] as? Data,
-              let incoming = try? JSONDecoder().decode(ReaderSettings.self, from: data) else { return }
-        let cleaned = incoming.clamped
-        cleaned.save()
-        DispatchQueue.main.async { self.settings = cleaned }
-        #endif
+    private func publishSettings() {
+        guard let session, session.activationState == .activated else { return }
+        do {
+            try session.updateApplicationContext(["settings": JSONEncoder().encode(settings)])
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func readSettings(_ context: [String: Any], onActivation: Bool = false) {
+        let data = context["settings"] as? Data
+        let incoming = data.flatMap { try? JSONDecoder().decode(ReaderSettings.self,from:$0) }
+        DispatchQueue.main.async {
+            if let remote = incoming {
+                #if os(watchOS)
+                var merged = remote.clamped
+                merged.mergeNewerControls(from:self.settings)
+                #else
+                var merged = self.settings
+                merged.mergeNewerControls(from:remote)
+                #endif
+                if merged != self.settings {
+                    merged.save()
+                    self.settings = merged
+                }
+            }
+            // Send once at activation. Receiving a context must not echo it.
+            if onActivation { self.publishSettings() }
+        }
     }
 
     func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String : Any]) {
@@ -76,11 +102,7 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
         updateState(session)
         if let error { DispatchQueue.main.async { self.error = error.localizedDescription } }
         if activationState == .activated {
-            #if os(iOS)
-            DispatchQueue.main.async { self.updateSettings(self.settings) }
-            #else
-            readSettings(session.receivedApplicationContext)
-            #endif
+            readSettings(session.receivedApplicationContext,onActivation:true)
         }
     }
 

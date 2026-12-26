@@ -40,10 +40,35 @@ enum ReaderAlignment: String, CaseIterable, Codable, Identifiable {
 enum CrownTravel {
     // SwiftUI offsets are relative units, not physical degrees.
     static let standard = 8.0
-    static let range = 0.25...256.0
+    static let minimum = 0.25
+    static func accepts(_ value: Double) -> Bool {
+        value.isFinite && value >= minimum
+    }
     static func valid(_ value: Double) -> Double {
         guard value.isFinite else { return standard }
-        return min(range.upperBound,max(range.lowerBound,value))
+        return max(minimum,value)
+    }
+}
+
+/// Shared by the display and the PDF slicer, in watch points.
+struct PDFWindow {
+    static let limits = 0.0...44.0
+    static let standard = 24.0
+    static func valid(_ value: Double) -> Double {
+        value.isFinite ? min(limits.upperBound,max(0,value.rounded())) : standard
+    }
+    let top: CGFloat
+    let bottom: CGFloat
+    let size: CGSize
+
+    init(screen: CGSize, immersive: Bool, pdf: Bool, settings: ReaderSettings) {
+        let header: CGFloat = immersive ? 0 : max(27,ceil(screen.height*0.115))
+        let footer: CGFloat = immersive ? 0 : max(12,ceil(screen.height*0.065))
+        top = max(header, pdf ? CGFloat(settings.pdfTop) : 0)
+        bottom = max(footer, pdf ? CGFloat(settings.pdfBottom) : 0)
+        // An additional four points protect the outer ends of lines on curved glass.
+        let side: CGFloat = pdf && (top > 0 || bottom > 0) ? 4 : (immersive ? 0 : 4)
+        size = CGSize(width:max(1,screen.width-2*side),height:max(1,screen.height-top-bottom))
     }
 }
 
@@ -67,9 +92,52 @@ struct ReaderSettings: Codable, Equatable {
         set { travel = CrownTravel.valid(newValue) }
     }
 
+    // Optional storage keeps settings written before 0.3.2 decodable.
+    private var topInset: Double?
+    private var bottomInset: Double?
+    var pdfTop: Double {
+        get { PDFWindow.valid(topInset ?? PDFWindow.standard) }
+        set { topInset = PDFWindow.valid(newValue) }
+    }
+    var pdfBottom: Double {
+        get { PDFWindow.valid(bottomInset ?? PDFWindow.standard) }
+        set { bottomInset = PDFWindow.valid(newValue) }
+    }
+    private var travelEdited: Double?
+    private var topEdited: Double?
+    private var bottomEdited: Double?
+
+    // The phone owns typography. Each shared control can be edited offline
+    // on either device without overwriting changes to the other two.
+    mutating func markEdits(from old: Self, at time: Double = Date().timeIntervalSince1970) {
+        travelEdited = crownTravel != old.crownTravel ? time : old.travelEdited
+        topEdited = pdfTop != old.pdfTop ? time : old.topEdited
+        bottomEdited = pdfBottom != old.pdfBottom ? time : old.bottomEdited
+    }
+
+    mutating func mergeNewerControls(from other: Self) {
+        if (other.travelEdited ?? 0) > (travelEdited ?? 0) {
+            travel = other.travel
+            travelEdited = other.travelEdited
+        }
+        if (other.topEdited ?? 0) > (topEdited ?? 0) {
+            topInset = other.topInset
+            topEdited = other.topEdited
+        }
+        if (other.bottomEdited ?? 0) > (bottomEdited ?? 0) {
+            bottomInset = other.bottomInset
+            bottomEdited = other.bottomEdited
+        }
+    }
+
     var layoutStyle: Self {
         var copy = self
         copy.travel = nil
+        copy.travelEdited = nil
+        copy.topInset = nil
+        copy.bottomInset = nil
+        copy.topEdited = nil
+        copy.bottomEdited = nil
         copy.crownPageTurn = true
         copy.doubleTap = true
         copy.showProgress = true

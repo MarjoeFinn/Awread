@@ -46,6 +46,13 @@ struct WatchHome: View {
                         Button { open(previous) } label: { Label(previous.title,systemImage:"bookmark.fill").lineLimit(2) }
                     }
                 }
+                NavigationLink {
+                    List {
+                        WatchControls(link:link,showPDF:true)
+                    }.navigationTitle("全局设置")
+                } label: {
+                    Label("全局设置",systemImage:"slider.horizontal.3")
+                }
                 Section("腕上书架") {
                     if library.books.isEmpty {
                         VStack(spacing:6) {
@@ -128,10 +135,7 @@ struct ReaderView: View {
     @FocusState private var focused: Bool
     @State private var crown = 0.0
     @State private var crownGate = CrownPageGate()
-    @AppStorage("reader.crownDistanceOverride") private var crownOverride = 0.0
-    private var crownTravel: Double {
-        crownOverride > 0 ? CrownTravel.valid(crownOverride) : link.settings.crownTravel
-    }
+    private var crownTravel: Double { link.settings.crownTravel }
     @State private var menu = false
     @State private var zoom = false
     @State private var leaving = false
@@ -167,20 +171,16 @@ struct ReaderView: View {
     }
 
     private func content(_ size: CGSize) -> some View {
-        let top: CGFloat = immersive ? 0 : max(27,ceil(size.height*0.115))
-        let bottom: CGFloat = immersive ? 0 : max(12,ceil(size.height*0.065))
-        let inset: CGFloat = immersive ? 0 : (book.format == .pdf ? 3 : 4)
-        let area = CGSize(width:max(1,size.width-2*inset),height:max(1,size.height-top-bottom))
+        let window = PDFWindow(screen:size,immersive:immersive,pdf:book.format == .pdf,settings:link.settings)
+        let area = window.size
         let spec = ReaderLayout(size:area,style:link.settings.layoutStyle,scale:scale,original:book.format == .pdf && original,immersive:immersive)
         return ZStack(alignment:.top) {
-            background.ignoresSafeArea()
+            (book.format == .pdf && immersive ? Color.white : background).ignoresSafeArea()
             pageImage(area)
                 .frame(width:area.width,height:area.height)
-                .padding(.top,top)
+                .padding(.top,window.top)
+                .padding(.bottom,window.bottom)
                 .transaction { $0.disablesAnimations = true; $0.animation = nil }
-            if doubleTapEnabled {
-                HandPageScroll(size:size) { turn(1) }
-            }
             Color.clear.contentShape(Rectangle())
                 .gesture(SpatialTapGesture().onEnded { event in
                     switch ReaderTapZone.hit(event.location,in:size) {
@@ -195,6 +195,18 @@ struct ReaderView: View {
                 .accessibilityAction(named:Text("目录和阅读设置")) { menu = true }
                 .accessibilityAction(named:Text("下一屏")) { turn(1) }
                 .accessibilityAction(named:Text("上一屏")) { turn(-1) }
+            // A stable, on-screen part of the next-page touch zone owns the shortcut.
+            // Keep the page image outside the pressed/highlighted control.
+            Button { turn(1) } label: {
+                Color.clear.frame(width:18,height:18).contentShape(Circle())
+            }
+            .buttonStyle(PageActionStyle())
+            .clipShape(Circle())
+            .focusEffectDisabled()
+            .accessibilityLabel("下一屏")
+            .handGestureShortcut(.primaryAction,isEnabled:doubleTapEnabled)
+            .simultaneousGesture(swipe)
+            .position(x:size.width*0.78,y:size.height*0.78)
             if !immersive { header }
             if immersive && !menu && !zoom {
                 FullScreenClockPreference()
@@ -229,7 +241,8 @@ struct ReaderView: View {
     }
 
     private var doubleTapEnabled: Bool {
-        link.settings.doubleTap && !menu && !zoom && !leaving && session.page?.next != nil
+        PageShortcut.enabled(preference:link.settings.doubleTap,active:phase == .active,
+                             obstructed:menu || zoom || leaving,hasNext:session.page?.next != nil)
     }
 
     private var header: some View {
@@ -297,8 +310,7 @@ struct ReaderView: View {
             .onChange(of:focused) { _,_ in crownGate.reset(at:crown) }
             .sheet(isPresented:$menu,onDismiss:closeMenu) {
                 ReaderMenu(book:book,frame:session.page,original:$original,immersive:$immersive,
-                    crownOverride:$crownOverride,phoneTravel:link.settings.crownTravel,
-                    crownEnabled:link.settings.crownPageTurn,
+                    link:link,
                     select:{ pendingJump = $0; menu = false },
                     close:{ menu = false },
                     showImage:{ openZoom = true; menu = false },
@@ -312,6 +324,7 @@ struct ReaderView: View {
             .onChange(of:phase) { _,new in
                 crownGate.reset(at:crown)
                 if new != .active { session.flush() }
+                else if !menu && !zoom && !leaving { focused = true }
             }
             .onDisappear { session.flush() }
     }
@@ -327,35 +340,51 @@ struct FullScreenClockPreference: View {
     }
 }
 
-// Allow watchOS to route Double Tap as native forward scrolling. A scroll
-// starts a single page turn. Reset only the scroll layer, never the image.
-private struct HandPageScroll: View {
-    let size: CGSize
-    let advance: () -> Void
-    @State private var generation = 0
+private struct PageActionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
+private struct WatchControls: View {
+    @ObservedObject var link: WatchLink
+    let showPDF: Bool
+    @State private var calibrating = false
+    private var settings: Binding<ReaderSettings> {
+        Binding(get:{ link.settings },set:{ link.updateSettings($0) })
+    }
 
     var body: some View {
-        let current = generation
-        ScrollView(.vertical,showsIndicators:false) {
-            Color.clear.frame(width:size.width,height:size.height * 2)
-        }
-        .frame(width:size.width,height:size.height)
-        .tint(.clear)
-        .scrollInputBehavior(.enabled,for:.handGestureShortcut)
-        .focusable(false)
-        .onScrollGeometryChange(for:Bool.self) { geometry in
-            geometry.contentOffset.y + geometry.contentInsets.top > 1
-        } action: { _, moved in
-            guard moved, current == generation else { return }
-            var instant = Transaction(animation:nil)
-            instant.disablesAnimations = true
-            withTransaction(instant) {
-                generation += 1
-                advance()
+        if showPDF {
+            Section("PDF 圆角保护") {
+                Stepper("上方 \(Int(link.settings.pdfTop)) 点",value:settings.pdfTop,in:PDFWindow.limits,step:1)
+                Stepper("下方 \(Int(link.settings.pdfBottom)) 点",value:settings.pdfBottom,in:PDFWindow.limits,step:1)
+                Button("上下贴边") { setEdges(0) }
+                Button("恢复圆角保护") { setEdges(PDFWindow.standard) }
             }
         }
-        .id(current)
-        .readerInputWithoutIndicators()
+        if link.settings.crownPageTurn {
+            Section("全局表冠行程") {
+                Button { calibrating = true } label: {
+                    VStack(alignment:.leading) {
+                        Text("转动校准")
+                        Text(String(format:"每屏 %.2f",link.settings.crownTravel))
+                            .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                .sheet(isPresented:$calibrating) { CrownCalibration(result:settings.crownTravel) }
+                Button("缩短行程 −20%") { settings.crownTravel.wrappedValue = link.settings.crownTravel*0.8 }
+                Button("加长行程 +25%") { settings.crownTravel.wrappedValue = link.settings.crownTravel*1.25 }
+                Button("恢复默认行程") { settings.crownTravel.wrappedValue = CrownTravel.standard }
+            }
+        } else {
+            Text("表冠翻页已在手机设置中关闭。").font(.footnote)
+        }
+    }
+
+    private func setEdges(_ value: Double) {
+        var next = link.settings
+        next.pdfTop = value
+        next.pdfBottom = value
+        link.updateSettings(next)
     }
 }
 
@@ -369,11 +398,11 @@ private struct CrownCalibration: View {
 
     var body: some View {
         VStack(spacing:5) {
-            Text("转动表冠，转到你希望翻一屏的距离。")
+            Text("转动表冠测量一屏行程")
                 .font(.footnote).multilineTextAlignment(.center)
-            Text(String(format:"%.2f",measured)).monospacedDigit()
+            Text(String(format:"%.2f",measured)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
             Button("使用这段行程") { result = CrownTravel.valid(measured); dismiss() }
-                .disabled(!CrownTravel.range.contains(measured))
+                .disabled(!CrownTravel.accepts(measured))
             HStack {
                 Button("重测") { origin = position; focused = true }
                 Button("取消") { dismiss() }
@@ -391,11 +420,7 @@ private struct ReaderMenu: View {
     let frame: ReaderPage?
     @Binding var original: Bool
     @Binding var immersive: Bool
-    @Binding var crownOverride: Double
-    let phoneTravel: Double
-    let crownEnabled: Bool
-    @State private var calibrating = false
-    private var distance: Double { crownOverride > 0 ? crownOverride : phoneTravel }
+    @ObservedObject var link: WatchLink
     let select: (ReadingPosition) -> Void
     let close: () -> Void
     let showImage: () -> Void
@@ -412,20 +437,7 @@ private struct ReaderMenu: View {
             Toggle("全屏阅读",isOn:$immersive)
             Text("点屏幕上方三分之一打开菜单，从左边缘向右滑回书架。")
                 .font(.caption2).foregroundStyle(.secondary)
-            if crownEnabled {
-                Section("每屏表冠行程") {
-                    Button { calibrating = true } label: {
-                        VStack(alignment:.leading) {
-                            Text("转动校准")
-                            Text((crownOverride > 0 ? "手表 " : "跟随手机 ") + String(format:"%.2f",distance))
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                    Button("缩短行程 −20%") { crownOverride = CrownTravel.valid(distance*0.8) }
-                    Button("加长行程 +25%") { crownOverride = CrownTravel.valid(distance*1.25) }
-                    if crownOverride > 0 { Button("跟随手机") { crownOverride = 0 } }
-                }
-            }
+            WatchControls(link:link,showPDF:book.format == .pdf)
             if book.format == .pdf {
                 Toggle("显示原始整页",isOn:$original)
                 Text(original ? "保留原始边距和整页版式" : "自动裁边，按屏宽分段翻阅")
@@ -449,6 +461,5 @@ private struct ReaderMenu: View {
         .scrollIndicators(.never,axes:[.horizontal,.vertical])
         .digitalCrownAccessory(.hidden)
         .onAppear { page = (frame?.position.pdfPage ?? 0)+1 }
-        .sheet(isPresented:$calibrating) { CrownCalibration(result:$crownOverride) }
     }
 }
