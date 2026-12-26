@@ -52,7 +52,8 @@ enum CrownTravel {
 
 /// Shared by the display and the PDF slicer, in watch points.
 struct PDFWindow {
-    static let limits = 0.0...44.0
+    static let steps = 0...44
+    static let limits = Double(steps.lowerBound)...Double(steps.upperBound)
     static let standard = 24.0
     static func valid(_ value: Double) -> Double {
         value.isFinite ? min(limits.upperBound,max(0,value.rounded())) : standard

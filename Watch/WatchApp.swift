@@ -396,6 +396,48 @@ private struct HandPageScroll: View {
     }
 }
 
+/// Native watchOS steppers reserve most of the width for +/- and enlarge
+/// the label. Keep the complete value between two independent touch targets.
+private struct WatchAdjustment: View {
+    let name: String
+    let unit: String
+    @Binding var value: Int
+    let limits: ClosedRange<Int>
+
+    var body: some View {
+        HStack(spacing:1) {
+            change(-1)
+            Text("\(name) \(value) \(unit)")
+                .font(.system(size:14,weight:.medium)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.68).allowsTightening(true)
+                .frame(maxWidth:.infinity)
+            change(1)
+        }
+        .frame(height:42)
+        .listRowInsets(EdgeInsets(top:2,leading:3,bottom:2,trailing:3))
+    }
+
+    private func change(_ delta: Int) -> some View {
+        let canChange = delta < 0 ? value > limits.lowerBound : value < limits.upperBound
+        return Button {
+            let next = value + delta
+            if limits.contains(next) { value = next }
+        } label: {
+            Image(systemName:delta < 0 ? "minus" : "plus")
+                .font(.system(size:15,weight:.semibold))
+                .frame(width:31,height:31)
+                .background(Color.white.opacity(0.13),in:Circle())
+                .frame(width:38,height:42)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .buttonRepeatBehavior(.enabled)
+        .disabled(!canChange)
+        .accessibilityLabel(Text((delta < 0 ? "减少" : "增加") + name))
+        .accessibilityValue(Text("\(value) \(unit)"))
+    }
+}
+
 private struct WatchControls: View {
     @ObservedObject var link: WatchLink
     let showPDF: Bool
@@ -404,11 +446,19 @@ private struct WatchControls: View {
         Binding(get:{ link.settings },set:{ link.updateSettings($0) })
     }
 
+    private func inset(_ key: WritableKeyPath<ReaderSettings,Double>) -> Binding<Int> {
+        Binding(get:{ Int(link.settings[keyPath:key]) },set:{ value in
+            var next = link.settings
+            next[keyPath:key] = Double(value)
+            link.updateSettings(next)
+        })
+    }
+
     var body: some View {
         if showPDF {
             Section("PDF 圆角保护") {
-                Stepper("上方 \(Int(link.settings.pdfTop)) 点",value:settings.pdfTop,in:PDFWindow.limits,step:1)
-                Stepper("下方 \(Int(link.settings.pdfBottom)) 点",value:settings.pdfBottom,in:PDFWindow.limits,step:1)
+                WatchAdjustment(name:"上方",unit:"点",value:inset(\.pdfTop),limits:PDFWindow.steps)
+                WatchAdjustment(name:"下方",unit:"点",value:inset(\.pdfBottom),limits:PDFWindow.steps)
                 Button("上下贴边") { setEdges(0) }
                 Button("恢复圆角保护") { setEdges(PDFWindow.standard) }
             }
@@ -419,7 +469,7 @@ private struct WatchControls: View {
                     VStack(alignment:.leading) {
                         Text("转动校准")
                         Text(String(format:"每屏 %.2f",link.settings.crownTravel))
-                            .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                            .font(.caption2).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7).foregroundStyle(.secondary)
                     }
                 }
                 .sheet(isPresented:$calibrating) { CrownCalibration(result:settings.crownTravel) }
@@ -450,9 +500,9 @@ private struct CrownCalibration: View {
 
     var body: some View {
         VStack(spacing:5) {
-            Text("转动表冠测量一屏行程")
-                .font(.footnote).multilineTextAlignment(.center)
-            Text(String(format:"%.2f",measured)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
+            Text("转动表冠测量行程")
+                .font(.system(size:13)).lineLimit(1).minimumScaleFactor(0.8)
+            Text(String(format:"%.2f",measured)).font(.system(size:21,weight:.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
             Button("使用这段行程") { result = CrownTravel.valid(measured); dismiss() }
                 .disabled(!CrownTravel.accepts(measured))
             HStack {
@@ -494,7 +544,7 @@ private struct ReaderMenu: View {
                 Toggle("显示原始整页",isOn:$original)
                 Text(original ? "保留原始边距和整页版式" : "自动裁边，按屏宽分段翻阅")
                     .font(.caption2).foregroundStyle(.secondary)
-                Stepper("第 \(page) 页",value:$page,in:1...max(1,book.pdfPageCount))
+                WatchAdjustment(name:"第",unit:"页",value:$page,limits:1...max(1,book.pdfPageCount))
                 Button("跳转") { select(ReadingPosition(pdfPage:page-1)) }
             } else {
                 Section("目录") {
