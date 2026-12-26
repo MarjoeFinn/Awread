@@ -190,45 +190,64 @@ final class ReaderTests: XCTestCase {
         XCTAssertEqual(session.page?.position.chapter,8)
     }
 
-    func testOneTurnPerCrownGesture() {
+    func testCrownTravelIndependentOfSampling() {
         var gate = CrownPageGate()
-        let forward = [0.2,0.6,1.0,3.2,7.1,22.0,21.4,19.0]
-        XCTAssertEqual(forward.compactMap { gate.update(to:$0,enabled:true) },[1])
-        gate.reset(at:19)
-        let reverse = [18.9,17.9,14.2,12.0,13.5]
-        XCTAssertEqual(reverse.compactMap { gate.update(to:$0,enabled:true) },[-1])
-        gate.reset(at:13.5)
-        XCTAssertNil(gate.update(to:13.8,enabled:true))
-        gate.reset(at:13.8)
-        XCTAssertNil(gate.update(to:22,enabled:false))
-        XCTAssertNil(gate.update(to:25,enabled:true))
-        gate.reset(at:25)
-        XCTAssertEqual(gate.update(to:26,enabled:true),1)
+        let samples = [0.25,0.5,1.5,3.8,4,5,8.1,13,15.8]
+        let steps = samples.map { gate.update(to:$0,enabled:true,travel:4) }
+        XCTAssertEqual(steps,[0,0,0,0,1,0,1,1,0])
+        XCTAssertEqual(gate.update(to:16,enabled:true,travel:4),1)
+        gate.reset(at:0)
+        XCTAssertEqual(gate.update(to:16,enabled:true,travel:4),4)
+        gate.reset(at:0)
+        XCTAssertEqual(gate.update(to:16,enabled:true,travel:8),2)
     }
 
-    func testCrownSpeedLimitsAndIdle() {
-        for (mode,delay) in [(CrownSpeed.slow,0.8),(.medium,0.45),(.fast,0.25)] {
-            var gate = CrownPageGate()
-            XCTAssertEqual(gate.update(to:1,enabled:true,speed:mode,now:0),1)
-            XCTAssertNil(gate.update(to:100,enabled:true,speed:mode,now:delay-0.01))
-            XCTAssertNil(gate.update(to:100.1,enabled:true,speed:mode,now:delay))
-            XCTAssertEqual(gate.update(to:102,enabled:true,speed:mode,now:delay+0.01),1)
-            XCTAssertEqual(gate.update(to:99,enabled:true,speed:mode,now:delay*2+0.02),-1)
-            gate.reset(at:99)
-            XCTAssertEqual(gate.update(to:98,enabled:true,speed:mode,now:delay*2+0.03),-1)
+    func testCrownDirectionAndMenu() {
+        var gate = CrownPageGate()
+        XCTAssertEqual(gate.update(to:7,enabled:true,travel:8),0)
+        XCTAssertEqual(gate.update(to:-1,enabled:true,travel:8),-1)
+        XCTAssertEqual(gate.update(to:-18,enabled:true,travel:8),-2)
+        XCTAssertEqual(gate.update(to:100,enabled:false,travel:8),0)
+        XCTAssertEqual(gate.update(to:101,enabled:true,travel:8),0)
+        gate.reset(at:101)
+        XCTAssertEqual(gate.update(to:108,enabled:true,travel:8),0)
+        XCTAssertEqual(gate.update(to:109,enabled:true,travel:8),1)
+        XCTAssertEqual(gate.update(to:.nan,enabled:true,travel:8),0)
+        XCTAssertEqual(gate.update(to:109,enabled:true,travel:8),0)
+    }
+
+    func testCrownTravelMigrationAndSync() throws {
+        var settings = ReaderSettings()
+        settings.fontSize = 21
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with:JSONEncoder().encode(settings)) as? [String:Any])
+        json["crownSpeed"] = "快速"
+        let old = try JSONDecoder().decode(ReaderSettings.self,from:JSONSerialization.data(withJSONObject:json))
+        XCTAssertEqual(old.crownTravel,CrownTravel.standard)
+        settings.crownTravel = 6.25
+        let copy = try JSONDecoder().decode(ReaderSettings.self,from:JSONEncoder().encode(settings))
+        XCTAssertEqual(copy.crownTravel,6.25)
+        XCTAssertEqual(copy.fontSize,21)
+        XCTAssertEqual(copy.layoutStyle,old.layoutStyle)
+        XCTAssertEqual(CrownTravel.valid(.nan),CrownTravel.standard)
+        XCTAssertGreaterThan(CrownTravel.valid(-1),0)
+    }
+
+    func testUpperThirdMenuAndPageZones() {
+        for size in [CGSize(width:187,height:223),CGSize(width:205,height:251)] {
+            let edge = size.height / 3
+            for x in [CGFloat(0),size.width/2,size.width-1] {
+                XCTAssertEqual(ReaderTapZone.hit(CGPoint(x:x,y:edge-0.1),in:size),.menu)
+            }
+            XCTAssertEqual(ReaderTapZone.hit(CGPoint(x:10,y:edge+1),in:size),.previous)
+            XCTAssertEqual(ReaderTapZone.hit(CGPoint(x:size.width-1,y:edge+1),in:size),.next)
         }
     }
 
-    func testCrownSpeedMigrationAndSync() throws {
-        var settings = ReaderSettings()
-        settings.fontSize = 21
-        let old = try JSONEncoder().encode(settings)
-        let decoded = try JSONDecoder().decode(ReaderSettings.self,from:old)
-        XCTAssertEqual(decoded.pageTurnSpeed,.single)
-        settings.pageTurnSpeed = .medium
-        let copy = try JSONDecoder().decode(ReaderSettings.self,from:JSONEncoder().encode(settings))
-        XCTAssertEqual(copy.pageTurnSpeed,.medium)
-        XCTAssertEqual(copy.fontSize,21)
-        XCTAssertEqual(copy.layoutStyle,decoded.layoutStyle)
+    func testFullScreenPagination() {
+        let content = String(repeating:"手表全屏分行，下一页👩🏽‍💻。",count:90)
+        let pager = TextPager(content,size:CGSize(width:187,height:223),settings:ReaderSettings(),rounded:true)
+        XCTAssertEqual(pager.ranges.indices.map { pager.pageText($0) }.joined(),content)
+        XCTAssertGreaterThan(pager.ranges.count,1)
+        XCTAssertNotNil(pager.render(0))
     }
 }

@@ -1,4 +1,4 @@
-# 腕阅 0.2.0（构建号 3）
+# 腕阅 0.3.0（构建号 4）
 
 iPhone 导入 TXT、EPUB 和 PDF，通过 WatchConnectivity 传到 Apple Watch 后可离线阅读。系统最低版本为 iOS 18 和 watchOS 11。此包提供 Xcode 工程及源码，需要重新编译并签名。请保留已安装的旧应用和书籍原件，先尝试覆盖更新。
 
@@ -16,9 +16,9 @@ iPhone 导入 TXT、EPUB 和 PDF，通过 WatchConnectivity 传到 Apple Watch �
 
 ## 阅读操作
 
-- 点左上角箭头、从屏幕左边缘向右滑，或点中央后选「返回书架」。点书架的「继续阅读」回到上次位置。
-- 点左右两侧、横滑或转动表冠翻页。默认表冠一次连续转动最多翻一屏，停转后重新计数。在 iPhone 设置或手表阅读菜单调整表冠速度，慢、中、快连续翻屏的最短间隔为 0.8、0.45、0.25 秒。手表可选择跟随手机，也可单独设置。图片放大时不限制连续缩放。启用系统双指互点和手机端的翻页开关后，食指与拇指互点两下前进一屏。应用在后台预排后两屏和前一屏，缓存最多六个页面。切换书籍和退出时保存进度。
-- 点中央打开目录，开启「沉浸阅读」可隐藏应用工具栏。为系统时间和表盘圆角留出空间。再点中央可恢复工具栏。
+- 默认全屏阅读。点屏幕上方三分之一打开菜单，左边缘右滑回书架。下方区域左半屏后退，右半屏前进。全屏下隐藏应用工具栏和进度，系统时间的隐藏取决于 watchOS。关闭全屏可恢复带返回键和进度的顶栏。
+- 表冠按行程翻页。在手表阅读菜单中点「转动校准」，转一段习惯的距离并保存。选择「跟随手机」可用 iPhone 设置里的每屏表冠行程。数值是系统回传的相对位移，数值越大需要转得越远。放大原图时转动表冠仍然缩放。
+- 双指互点使用 watchOS 的原生滚动动作。滚动开始时切换预排页面，应用不会模拟点击。系统需要先识别手势。需要在兼容的手表上启用双指互点。
 - PDF 默认裁边、按宽度分屏，页码后显示本页的分段位置。点中央可切换「显示原始整页」、跳页或「放大原图」。放大模式用表冠调节 1 至 6 倍，拖动查看细节，点图片切换 1 倍和 2 倍。遇到浅色笔迹或复杂图版，使用原始整页核对。
 - 对小字扫描书，在 iPhone 书架点「生成手表文字版」。手机优先提取文字，文字层过短时用本机 Vision 识别，生成单独的 TXT 并尝试发送。原 PDF 保留。图片、分栏和公式可能丢失或识别有误。连接暂不可用时可稍后从书架重新发送。
 - TXT 和 EPUB 文字支持字号、行距、段距、字距、边距和主题同步。输入文件上限 80 MiB，传输包上限 128 MiB。
@@ -27,6 +27,7 @@ iPhone 导入 TXT、EPUB 和 PDF，通过 WatchConnectivity 传到 Apple Watch �
 
 仓库工作流使用 XcodeGen 从 `project.yml` 重建工程并运行 `python3 scripts/fix_embed.py`。若用此方式改标识，请同步修改 project.yml。GitHub Actions 工作流 Build WristReader (unsigned) 会编译设备版本、运行 iOS 模拟器 XCTest，导出未签名包与日志。
 
-本次交付已做 Swift 语法树检查、工程文件与目标成员检查、PDF 分屏模拟、旧包目录和可执行权限回归检查。当前环境没有 Xcode，尚未运行此次修改的原生编译、XCTest 或真机验收。Xcode 中使用 WristReader scheme 执行 Product → Test。还需用真机确认连续双指翻页、跨章节续读、沉浸模式返回、原图放大和手机传书。
+模拟器检查包括表冠位移、反向翻页、旧偏好兼容、触摸分区、圆角文字分页、PDF 分段和书签。仍需在配对手表上确认时钟隐藏、手势响应、表冠手感和实际传书。
+参考实现及平台说明见 [HackerNewsWatch](https://github.com/wieslawsoltes/HackerNewsWatch)、[WatchOs-Pdf-Reader](https://github.com/JvAlm71/WatchOs-Pdf-Reader)、[Apple 原生双指滚动](https://developer.apple.com/documentation/swiftui/scrollinputkind/handgestureshortcut) 和 [watchOS 时钟显示的社区实践](https://medium.com/@zj56789012/how-to-hide-time-on-apple-watch-9893ed0eff09)。
 
 本项目基于 MarjoeFinn/Awread，沿用 GPL-3.0 许可，详见 LICENSE。功能设计参考 [阅读](https://github.com/gedoor/legado)。第三方依赖 ZIPFoundation 使用 MIT 许可。

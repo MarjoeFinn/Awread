@@ -17,17 +17,19 @@ final class PageEngine {
     private let settings: ReaderSettings
     private let size: CGSize
     private let originalPDF: Bool
+    private let rounded: Bool
     private let scale: CGFloat
     private var document: CGPDFDocument?
     private var papers = [(Int, Paper)]()
     private var pagers = [(Int, Int, TextPager)]()
 
-    init(book: Book, settings: ReaderSettings, size: CGSize, scale: CGFloat, originalPDF: Bool) {
+    init(book: Book, settings: ReaderSettings, size: CGSize, scale: CGFloat, originalPDF: Bool, rounded: Bool = false) {
         self.book = book
         self.settings = settings.clamped
         self.size = size
         self.scale = scale
         self.originalPDF = originalPDF
+        self.rounded = rounded
     }
 
     private func paper(_ index: Int) -> Paper? {
@@ -84,7 +86,7 @@ final class PageEngine {
             if let found = pagers.first(where:{ $0.0 == p.chapter && $0.1 == p.block }) {
                 pager = found.2
             } else {
-                pager = TextPager(block.text,size:size,settings:settings)
+                pager = TextPager(block.text,size:size,settings:settings,rounded:rounded)
                 pagers.append((p.chapter,p.block,pager))
                 if pagers.count > 3 { pagers.removeFirst() }
             }

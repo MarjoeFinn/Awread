@@ -37,20 +37,13 @@ enum ReaderAlignment: String, CaseIterable, Codable, Identifiable {
     var id: String { rawValue }
 }
 
-enum CrownSpeed: String, CaseIterable, Codable, Identifiable {
-    case single = "一次一屏"
-    case slow = "慢速"
-    case medium = "中速"
-    case fast = "快速"
-    var id: String { rawValue }
-
-    var repeatInterval: TimeInterval? {
-        switch self {
-        case .single: return nil
-        case .slow: return 0.8
-        case .medium: return 0.45
-        case .fast: return 0.25
-        }
+enum CrownTravel {
+    // SwiftUI offsets are relative units, not physical degrees.
+    static let standard = 8.0
+    static let range = 0.25...256.0
+    static func valid(_ value: Double) -> Double {
+        guard value.isFinite else { return standard }
+        return min(range.upperBound,max(range.lowerBound,value))
     }
 }
 
@@ -67,16 +60,16 @@ struct ReaderSettings: Codable, Equatable {
     var doubleTap = true
     var crownPageTurn = true
     var showProgress = true
-    // A missing key in previously saved settings keeps the one-page default.
-    private var crownSpeed: CrownSpeed?
-    var pageTurnSpeed: CrownSpeed {
-        get { crownSpeed ?? .single }
-        set { crownSpeed = newValue }
+    // Legacy speed settings are ignored, so no older preferences are lost.
+    private var travel: Double?
+    var crownTravel: Double {
+        get { CrownTravel.valid(travel ?? CrownTravel.standard) }
+        set { travel = CrownTravel.valid(newValue) }
     }
 
     var layoutStyle: Self {
         var copy = self
-        copy.crownSpeed = nil
+        copy.travel = nil
         copy.crownPageTurn = true
         copy.doubleTap = true
         copy.showProgress = true

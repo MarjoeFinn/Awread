@@ -6,10 +6,11 @@ struct TextPager {
     let text: NSString
     let ranges: [NSRange]
     private let framesetter: CTFramesetter
+    private let path: CGPath
     let size: CGSize
     let settings: ReaderSettings
 
-    init(_ string: String, size: CGSize, settings: ReaderSettings) {
+    init(_ string: String, size: CGSize, settings: ReaderSettings, rounded: Bool = false) {
         self.text = string as NSString
         self.size = CGSize(width: max(20,size.width-2*settings.margin),height: max(24,size.height-2*settings.margin))
         self.settings = settings
@@ -40,7 +41,12 @@ struct TextPager {
         let attr = NSAttributedString(string:string,attributes:attributes)
         let framesetter = CTFramesetterCreateWithAttributedString(attr as CFAttributedString)
         self.framesetter = framesetter
-        let path = CGPath(rect: CGRect(origin:.zero,size:self.size), transform:nil)
+        let bounds = CGRect(origin:.zero,size:self.size)
+        let radius = min(bounds.width/4, max(0, size.width * 0.205 - settings.margin))
+        let path = rounded
+            ? CGPath(roundedRect:bounds,cornerWidth:radius,cornerHeight:radius,transform:nil)
+            : CGPath(rect:bounds,transform:nil)
+        self.path = path
         let ns = string as NSString
         var start = 0, pages: [NSRange] = []
         while start < ns.length {
@@ -78,7 +84,7 @@ struct TextPager {
         ctx.scaleBy(x:scale,y:scale)
         ctx.setFillColor(CGColor(red:bg.0,green:bg.1,blue:bg.2,alpha:1)); ctx.fill(CGRect(origin:.zero,size:size))
         ctx.textMatrix = .identity
-        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location:range.location,length:range.length),CGPath(rect:CGRect(origin:.zero,size:size),transform:nil),nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location:range.location,length:range.length),path,nil)
         CTFrameDraw(frame,ctx)
         return ctx.makeImage()
     }

@@ -93,10 +93,8 @@ struct PhoneHome: View {
                         Toggle("双指互点 / 双捏合：下一页", isOn: $config.doubleTap)
                         Toggle("表冠翻页", isOn: $config.crownPageTurn)
                         if config.crownPageTurn {
-                            Picker("表冠翻页速度", selection: $config.pageTurnSpeed) {
-                                ForEach(CrownSpeed.allCases) { Text($0.rawValue).tag($0) }
-                            }
-                            Text("一次一屏需停转后再翻。连续转动时，慢速、中速、快速的最短间隔分别为 0.8、0.45、0.25 秒。手表菜单里选「跟随手机」即可同步。")
+                            control("每屏表冠行程",value:$config.crownTravel,range:1...64,step:1)
+                            Text("值越大，翻一屏需要转得越远。手表阅读菜单可直接转动表冠校准，或选「跟随手机」。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         Toggle("显示顶部进度", isOn: $config.showProgress)
@@ -104,7 +102,7 @@ struct PhoneHome: View {
                         Button("恢复默认") { config = ReaderSettings() }
                     }
                     Section {
-                        Text("点手表左上角回书架，点中央看目录。PDF 默认裁边并按屏宽分段。手机书架可生成独立文字版，扫描页使用本机识别，可能有错字或遗漏，原版会保留。")
+                        Text("点手表屏幕上方三分之一打开菜单，从左边缘右滑回书架。PDF 默认裁边并按屏宽分段。手机书架可生成独立文字版，扫描页使用本机识别，可能有错字或遗漏，原版会保留。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }

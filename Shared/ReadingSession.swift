@@ -24,7 +24,7 @@ final class ReadingSession: ObservableObject {
         position = Positions.load(book)
     }
 
-    func layout(size: CGSize, style: ReaderSettings, scale: CGFloat, original: Bool) {
+    func layout(size: CGSize, style: ReaderSettings, scale: CGFloat, original: Bool, rounded: Bool = false) {
         guard size.width > 32, size.height > 40 else { return }
         stopped = false
         epoch += 1
@@ -32,7 +32,7 @@ final class ReadingSession: ObservableObject {
         cache.removeAll()
         order.removeAll()
         turns.removeAll()
-        engine = PageEngine(book:book,settings:style,size:size,scale:scale,originalPDF:original)
+        engine = PageEngine(book:book,settings:style,size:size,scale:scale,originalPDF:original,rounded:rounded)
         demand = position
         pump()
     }
@@ -44,9 +44,12 @@ final class ReadingSession: ObservableObject {
         pump()
     }
 
-    // Do not queue a stream of repeat events behind a slow PDF render.
-    var readyForCrown: Bool {
-        !stopped && page != nil && demand == nil && turns.isEmpty
+    func turnByCrown(_ count: Int) {
+        guard !stopped, page != nil, count != 0 else { return }
+        // Coalesce one event. Do not animate through intermediate cached frames.
+        let available = max(0,12 - turns.count)
+        turns += Array(repeating:count > 0 ? 1 : -1,count:min(available,abs(count)))
+        pump()
     }
 
     func jump(_ p: ReadingPosition) {
@@ -121,39 +124,38 @@ final class ReadingSession: ObservableObject {
     }
 }
 
-/// One physical rotation may deliver many values, including momentum and bounce.
+/// Consume a signed displacement, retaining the fractional travel across updates.
+/// No clock, tap simulation or delay is involved. Reverse motion starts fresh.
 struct CrownPageGate {
-    private var anchor = 0.0
-    private var lastTurn: TimeInterval?
-    private var blocked = false
+    private var last = 0.0
+    private var remainder = 0.0
 
     mutating func reset(at value: Double) {
-        anchor = value
-        lastTurn = nil
-        blocked = false
+        last = value.isFinite ? value : 0
+        remainder = 0
     }
 
-    mutating func update(to value: Double, enabled: Bool, speed: CrownSpeed = .single,
-                         now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int? {
-        guard value.isFinite, now.isFinite else { return nil }
-        guard enabled else {
-            anchor = value
-            blocked = true
-            return nil
-        }
-        guard !blocked else { return nil }
-        if let lastTurn {
-            guard let interval = speed.repeatInterval else { return nil }
-            // Discard excess motion during the cooldown. Never replay it after release.
-            if now - lastTurn < interval {
-                anchor = value
-                return nil
-            }
-        }
-        let delta = value - anchor
-        guard abs(delta) >= 1 else { return nil }
-        lastTurn = now
-        anchor = value
-        return delta > 0 ? 1 : -1
+    mutating func update(to value: Double, enabled: Bool, travel: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        guard enabled else { reset(at:value); return 0 }
+        let delta = value - last
+        last = value
+        guard delta.isFinite, delta != 0 else { return 0 }
+        if delta.sign != remainder.sign { remainder = 0 }
+        let threshold = CrownTravel.valid(travel)
+        remainder += delta
+        let steps = min(12.0,abs(remainder)/threshold)
+        guard steps >= 1 else { return 0 }
+        let count = Int(steps) * (remainder > 0 ? 1 : -1)
+        remainder = remainder.truncatingRemainder(dividingBy:threshold)
+        return count
+    }
+}
+
+enum ReaderTapZone: Equatable {
+    case menu, previous, next
+    static func hit(_ point: CGPoint, in size: CGSize) -> Self {
+        if point.y < size.height / 3 { return .menu }
+        return point.x < size.width / 2 ? .previous : .next
     }
 }
