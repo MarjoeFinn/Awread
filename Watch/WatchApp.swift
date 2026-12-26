@@ -276,6 +276,7 @@ struct ReaderView: View {
             .focusable(true).focused($focused)
             .digitalCrownRotation(crownInput)
             .digitalCrownAccessory(.hidden)
+            .focusEffectDisabled()
             .onAppear { crownGate.reset(at:crown); focused = true }
             .onChange(of:crownTravel) { _,_ in crownGate.reset(at:crown) }
             .onChange(of:focused) { _,_ in crownGate.reset(at:crown) }
@@ -325,6 +326,7 @@ private struct HandPageScroll: View {
         }
         .frame(width:size.width,height:size.height)
         .scrollIndicators(.hidden)
+        .focusEffectDisabled()
         .scrollInputBehavior(.enabled,for:.handGestureShortcut)
         .focusable(false)
         .onScrollGeometryChange(for:Bool.self) { geometry in

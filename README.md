@@ -1,4 +1,4 @@
-# 腕阅 0.3.0（构建号 5）
+# 腕阅 0.3.0（构建号 6）
 
 iPhone 导入 TXT、EPUB 和 PDF，通过 WatchConnectivity 传到 Apple Watch 后可离线阅读。系统最低版本为 iOS 18 和 watchOS 11。此包提供 Xcode 工程及源码，需要重新编译并签名。请保留已安装的旧应用和书籍原件，先尝试覆盖更新。
 
