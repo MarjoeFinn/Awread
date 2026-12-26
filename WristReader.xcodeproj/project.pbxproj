@@ -27,6 +27,7 @@
 		92E4F85BAC53739371830CAB /* ReadingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FD276B3313B2DBA974AACC2 /* ReadingSession.swift */; };
 		945EA497F7303A84D7AA0BE8 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = EFEBCBC977866EBB872C7DF9 /* ZIPFoundation */; };
 		B79BEA0351BC8A3F1408F4DF /* PhoneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79B51739645178FC072E5311 /* PhoneApp.swift */; };
+		B9122820536A4B07D369CE32 /* WallpaperEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA9024CB5672AAFF5791D361 /* WallpaperEditor.swift */; };
 		B8C6348F409A0984136F7DD7 /* Paginator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D7FBAFC0E8AC8491E2D2395 /* Paginator.swift */; };
 		BD3674673136BA0C5378A683 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 561BB053A5DB6CCDF3795552 /* LibraryStore.swift */; };
 		C30600358E8311DD66F4EC70 /* PageEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F7150E11A2C93E2E84561C1 /* PageEngine.swift */; };
@@ -78,6 +79,7 @@
 		2FD276B3313B2DBA974AACC2 /* ReadingSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingSession.swift; sourceTree = "<group>"; };
 		561BB053A5DB6CCDF3795552 /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStore.swift; sourceTree = "<group>"; };
 		79B51739645178FC072E5311 /* PhoneApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneApp.swift; sourceTree = "<group>"; };
+		BA9024CB5672AAFF5791D361 /* WallpaperEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperEditor.swift; sourceTree = "<group>"; };
 		81B0573FB343812567C463EE /* Importer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Importer.swift; sourceTree = "<group>"; };
 		8D7FBAFC0E8AC8491E2D2395 /* Paginator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Paginator.swift; sourceTree = "<group>"; };
 		AC36C16C595AC985C0D7C729 /* WatchLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchLink.swift; sourceTree = "<group>"; };
@@ -139,6 +141,7 @@
 				14A7595847BA12AF79EB53A8 /* Assets.xcassets */,
 				81B0573FB343812567C463EE /* Importer.swift */,
 				79B51739645178FC072E5311 /* PhoneApp.swift */,
+				BA9024CB5672AAFF5791D361 /* WallpaperEditor.swift */,
 			);
 			path = Phone;
 			sourceTree = "<group>";
@@ -334,6 +337,7 @@
 				4E8E55283E506D5840F0F414 /* PageRaster.swift in Sources */,
 				B8C6348F409A0984136F7DD7 /* Paginator.swift in Sources */,
 				B79BEA0351BC8A3F1408F4DF /* PhoneApp.swift in Sources */,
+				B9122820536A4B07D369CE32 /* WallpaperEditor.swift in Sources */,
 				7F7622D0B8036D6B02B31E22 /* ReaderSettings.swift in Sources */,
 				0D5B2BD14F9141065CB3824F /* ReadingSession.swift in Sources */,
 				5DD201ABC78D9A57D170DB17 /* WatchLink.swift in Sources */,
@@ -391,7 +395,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -404,7 +408,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 0.3.2;
+				MARKETING_VERSION = 0.3.3;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -484,7 +488,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 9;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -503,7 +507,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 0.3.2;
+				MARKETING_VERSION = 0.3.3;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
