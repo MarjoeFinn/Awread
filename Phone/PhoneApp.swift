@@ -86,6 +86,19 @@ struct PhoneHome: View {
                         Picker("对齐", selection: config.alignment) { ForEach(ReaderAlignment.allCases) { Text($0.rawValue).tag($0) } }
                         Picker("主题", selection: config.theme) { ForEach(ReaderTheme.allCases) { Text($0.rawValue).tag($0) } }
                     }
+                    Section("TXT 与 EPUB") {
+                        Picker("首行缩进",selection:config.firstLine) {
+                            ForEach(FirstLine.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        Picker("段落整理",selection:config.paragraphFlow) {
+                            ForEach(ParagraphFlow.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        Picker("繁简转换",selection:config.hanScript) {
+                            ForEach(HanScript.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        Text("合并中文断行会连接前后都是汉字的相邻行。空行、段首缩进和句末标点仍会分段。排版和繁简转换不修改原书。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     Section("阅读背景") {
                         NavigationLink {
                             WallpaperEditor(link:link)
@@ -109,7 +122,13 @@ struct PhoneHome: View {
                         Text("上下可分开调节，设为 0 可贴边显示。自动裁边模式会按可用高度重新分屏。").font(.footnote).foregroundStyle(.secondary)
                     }
                     Section("全局翻页设置") {
-                        Toggle("双指互点 / 双捏合：下一页", isOn: config.doubleTap)
+                        Picker("捏合翻页",selection:config.pinchMode) {
+                            ForEach(PinchMode.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        if link.settings.pinchMode == .once {
+                            Text("在 Apple Watch 的设置 → 无障碍 → 辅助触控 → 手势里，将互点一下设为轻点。启用辅助触控后让焦点停在「下一屏」。这会改变系统手势，恢复互点两下时请关闭辅助触控。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                         Toggle("表冠翻页", isOn: config.crownPageTurn)
                         if link.settings.crownPageTurn {
                             CrownEntry(travel:config.crownTravel)

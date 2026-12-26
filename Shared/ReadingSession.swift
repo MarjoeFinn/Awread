@@ -195,3 +195,30 @@ struct HandScrollGate {
         return true
     }
 }
+
+/// A menu and its image viewer share one presentation. Native dismissal can
+/// clear isPresented before the sheet has released gesture ownership.
+struct ReaderPanel {
+    var isPresented = false
+    private(set) var zooming = false
+    private(set) var blocksInput = false
+    private(set) var revision = 0
+
+    mutating func present() {
+        guard !blocksInput else { return }
+        blocksInput = true
+        isPresented = true
+    }
+
+    mutating func showImage() {
+        guard isPresented else { return }
+        zooming = true
+    }
+
+    mutating func didDismiss() {
+        isPresented = false
+        zooming = false
+        blocksInput = false
+        revision += 1
+    }
+}

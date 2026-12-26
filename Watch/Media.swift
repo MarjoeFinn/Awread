@@ -31,7 +31,7 @@ struct ImageZoomView: View {
                         })
                     .onTapGesture { zoom = zoom < 1.05 ? 2 : 1; pan = .zero }
                     .accessibilityLabel(Text(label))
-                Button { dismiss() } label: {
+                Button { focused = false; dismiss() } label: {
                     Image(systemName:"xmark").font(.caption).frame(width:30,height:30)
                         .background(.black.opacity(0.65),in:Circle()).foregroundStyle(.white)
                 }.buttonStyle(.plain).padding(.leading,14).padding(.top,5).accessibilityLabel("关闭放大")
@@ -45,6 +45,7 @@ struct ImageZoomView: View {
         .digitalCrownRotation($zoom,from:1,through:6,by:0.1,sensitivity:.low,isContinuous:false,isHapticFeedbackEnabled:false)
         .readerInputWithoutIndicators()
         .onAppear { focused = true }
+        .onDisappear { focused = false }
     }
 
     private func clamped(_ offset: CGSize,base: CGSize,viewport: CGSize) -> CGSize {

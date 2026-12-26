@@ -37,6 +37,35 @@ enum ReaderAlignment: String, CaseIterable, Codable, Identifiable {
     var id: String { rawValue }
 }
 
+enum PinchMode: String, Codable, CaseIterable, Identifiable {
+    case off = "关闭", twice = "互点两下", once = "互点一下（辅助触控）"
+    var id: Self { self }
+}
+
+enum FirstLine: String, Codable, CaseIterable, Identifiable {
+    case flush = "不缩进", one = "缩进一字", two = "缩进两字", source = "保留原文"
+    var id: Self { self }
+    var count: CGFloat {
+        switch self { case .one: return 1; case .two: return 2; default: return 0 }
+    }
+}
+
+enum ParagraphFlow: String, Codable, CaseIterable, Identifiable {
+    case source = "保留换行", compact = "去除空行", reflow = "合并中文断行"
+    var id: Self { self }
+}
+
+enum HanScript: String, Codable, CaseIterable, Identifiable {
+    case source = "原文", simplified = "简体", traditional = "繁體"
+    var id: Self { self }
+
+    func convert(_ text: String) -> String {
+        guard self != .source else { return text }
+        let name = self == .simplified ? "Traditional-Simplified" : "Simplified-Traditional"
+        return text.applyingTransform(StringTransform(rawValue:name),reverse:false) ?? text
+    }
+}
+
 enum CrownTravel {
     // SwiftUI offsets are relative units, not physical degrees.
     static let standard = 8.0
@@ -93,6 +122,30 @@ struct ReaderSettings: Codable, Equatable {
     var alignment: ReaderAlignment = .left
     var theme: ReaderTheme = .black
     var doubleTap = true
+    private var gesture: PinchMode?
+    private var indent: FirstLine?
+    private var flow: ParagraphFlow?
+    private var script: HanScript?
+    private var gestureEdited: Double?
+    private var indentEdited: Double?
+    private var flowEdited: Double?
+    private var scriptEdited: Double?
+    var pinchMode: PinchMode {
+        get { gesture ?? (doubleTap ? .twice : .off) }
+        set { gesture = newValue; doubleTap = newValue == .twice }
+    }
+    var firstLine: FirstLine {
+        get { indent ?? .flush }
+        set { indent = newValue }
+    }
+    var paragraphFlow: ParagraphFlow {
+        get { flow ?? .compact }
+        set { flow = newValue }
+    }
+    var hanScript: HanScript {
+        get { script ?? .source }
+        set { script = newValue }
+    }
     var crownPageTurn = true
     var showProgress = true
     // Legacy speed settings are ignored, so no older preferences are lost.
@@ -117,15 +170,35 @@ struct ReaderSettings: Codable, Equatable {
     private var topEdited: Double?
     private var bottomEdited: Double?
 
-    // The phone owns typography. Each shared control can be edited offline
-    // on either device without overwriting changes to the other two.
+    // Each shared control merges independently after offline changes.
     mutating func markEdits(from old: Self, at time: Double = Date().timeIntervalSince1970) {
+        gestureEdited = pinchMode != old.pinchMode ? time : old.gestureEdited
+        indentEdited = firstLine != old.firstLine ? time : old.indentEdited
+        flowEdited = paragraphFlow != old.paragraphFlow ? time : old.flowEdited
+        scriptEdited = hanScript != old.hanScript ? time : old.scriptEdited
         travelEdited = crownTravel != old.crownTravel ? time : old.travelEdited
         topEdited = pdfTop != old.pdfTop ? time : old.topEdited
         bottomEdited = pdfBottom != old.pdfBottom ? time : old.bottomEdited
     }
 
     mutating func mergeNewerControls(from other: Self) {
+        if (other.scriptEdited ?? 0) > (scriptEdited ?? 0) {
+            script = other.script
+            scriptEdited = other.scriptEdited
+        }
+        if (other.flowEdited ?? 0) > (flowEdited ?? 0) {
+            flow = other.flow
+            flowEdited = other.flowEdited
+        }
+        if (other.indentEdited ?? 0) > (indentEdited ?? 0) {
+            indent = other.indent
+            indentEdited = other.indentEdited
+        }
+        if (other.gestureEdited ?? 0) > (gestureEdited ?? 0) {
+            gesture = other.gesture
+            gestureEdited = other.gestureEdited
+            doubleTap = other.doubleTap
+        }
         if (other.travelEdited ?? 0) > (travelEdited ?? 0) {
             travel = other.travel
             travelEdited = other.travelEdited
@@ -142,6 +215,11 @@ struct ReaderSettings: Codable, Equatable {
 
     var layoutStyle: Self {
         var copy = self
+        copy.gesture = nil
+        copy.gestureEdited = nil
+        copy.indentEdited = nil
+        copy.flowEdited = nil
+        copy.scriptEdited = nil
         copy.wallpaper = nil
         copy.travel = nil
         copy.travelEdited = nil
