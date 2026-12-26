@@ -12,12 +12,9 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Generate native Xcode project
+      - name: Check native Xcode project and Watch destination
         run: |
           xcodebuild -version
-          xcodegen generate
           python3 scripts/fix_embed.py
           xcodebuild -list -project WristReader.xcodeproj
       - name: Build iOS app + watchOS companion for devices
