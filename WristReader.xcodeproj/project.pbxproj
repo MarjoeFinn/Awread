@@ -21,7 +21,6 @@
 		5DD201ABC78D9A57D170DB17 /* WatchLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC36C16C595AC985C0D7C729 /* WatchLink.swift */; };
 		685FE833CB169B415DBFAE18 /* Book.swift in Sources */ = {isa = PBXBuildFile; fileRef = 068B078829BD348D7FFC023C /* Book.swift */; };
 		73BE23A4745263CD7A0219B0 /* ReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DF648CF1BBD8057CFE9DAD3 /* ReaderTests.swift */; };
-		743640C2BA1501B15BA8BCF6 /* PDFText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AF07608D9D98106327762DC /* PDFText.swift */; };
 		74BF4B6C2A2451606F2D62A5 /* Importer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81B0573FB343812567C463EE /* Importer.swift */; };
 		7583AE448E09C0866A7E2CE1 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 561BB053A5DB6CCDF3795552 /* LibraryStore.swift */; };
 		7F7622D0B8036D6B02B31E22 /* ReaderSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4927CE893A1039F717DDE10 /* ReaderSettings.swift */; };
@@ -78,7 +77,6 @@
 		28C5ECADDC789B6768CBA35A /* WristReader.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = WristReader.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		2FD276B3313B2DBA974AACC2 /* ReadingSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingSession.swift; sourceTree = "<group>"; };
 		561BB053A5DB6CCDF3795552 /* LibraryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStore.swift; sourceTree = "<group>"; };
-		5AF07608D9D98106327762DC /* PDFText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFText.swift; sourceTree = "<group>"; };
 		79B51739645178FC072E5311 /* PhoneApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneApp.swift; sourceTree = "<group>"; };
 		81B0573FB343812567C463EE /* Importer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Importer.swift; sourceTree = "<group>"; };
 		8D7FBAFC0E8AC8491E2D2395 /* Paginator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Paginator.swift; sourceTree = "<group>"; };
@@ -140,7 +138,6 @@
 			children = (
 				14A7595847BA12AF79EB53A8 /* Assets.xcassets */,
 				81B0573FB343812567C463EE /* Importer.swift */,
-				5AF07608D9D98106327762DC /* PDFText.swift */,
 				79B51739645178FC072E5311 /* PhoneApp.swift */,
 			);
 			path = Phone;
@@ -333,7 +330,6 @@
 				305EAF9A29C1B3318831C439 /* Book.swift in Sources */,
 				74BF4B6C2A2451606F2D62A5 /* Importer.swift in Sources */,
 				BD3674673136BA0C5378A683 /* LibraryStore.swift in Sources */,
-				743640C2BA1501B15BA8BCF6 /* PDFText.swift in Sources */,
 				02969891721E00E6264AA9C1 /* PageEngine.swift in Sources */,
 				4E8E55283E506D5840F0F414 /* PageRaster.swift in Sources */,
 				B8C6348F409A0984136F7DD7 /* Paginator.swift in Sources */,
@@ -395,7 +391,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -408,7 +404,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.3.2;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -488,7 +484,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -507,7 +503,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 0.3.1;
+				MARKETING_VERSION = 0.3.2;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
