@@ -78,17 +78,19 @@ struct TextPager {
     private let framesetter: CTFramesetter
     private let path: CGPath
     private let fullScreen: Bool
+    private let continuous: Bool
     private let canvasWidth: CGFloat
     let size: CGSize
     let settings: ReaderSettings
 
-    init(_ source: String, size: CGSize, settings: ReaderSettings, rounded: Bool = false) {
+    init(_ source: String, size: CGSize, settings: ReaderSettings, rounded: Bool = false, continuous: Bool = false) {
+        self.continuous = continuous
         let prose = DisplayProse(source,style:settings)
         let string = prose.string
-        self.fullScreen = rounded
+        self.fullScreen = rounded && !continuous
         self.canvasWidth = max(20,size.width)
         self.text = string as NSString
-        self.size = CGSize(width: max(20,size.width-2*settings.margin),height: rounded ? max(24,size.height) : max(24,size.height-2*settings.margin))
+        self.size = CGSize(width: max(20,size.width-2*settings.margin),height: (continuous || rounded) ? max(24,size.height) : max(24,size.height-2*settings.margin))
         self.settings = settings
         let fontSize = CGFloat(settings.fontSize)
         let regular = settings.font.postScriptName.map { CTFontCreateWithName($0 as CFString,fontSize,nil) }
@@ -98,7 +100,7 @@ struct TextPager {
         let fg = settings.theme.foreground
         var alignment: CTTextAlignment = settings.alignment == .justified ? .justified : .left
         var line: CGFloat = settings.lineSpacing, para: CGFloat = settings.paragraphSpacing
-        let cornerWidth = rounded ? size.width * 0.41 : 0
+        let cornerWidth = rounded && !continuous ? size.width * 0.41 : 0
         let usable = size.width - max(cornerWidth,settings.margin*2)
         var indent = min(settings.firstLine.count * fontSize,max(0,usable - 2*fontSize))
         let style = withUnsafePointer(to: &indent) { ind in
@@ -126,7 +128,7 @@ struct TextPager {
         let bounds = CGRect(origin:.zero,size:self.size)
         let radius = min(bounds.width/4, max(0, size.width * 0.205 - settings.margin))
         let path: CGPath
-        if rounded {
+        if rounded && !continuous {
             // Reserve space horizontally for the first/last lines, never a top or bottom bar.
             let w = bounds.width, h = bounds.height
             let cap = min(h * 0.18, fontSize * 0.86)
@@ -181,7 +183,20 @@ struct TextPager {
         let range = ranges[min(max(index,0),ranges.count-1)]
         // Only render ink. The watch draws one continuous background under the
         // entire viewport, including the margins and the curved corners.
-        let w = max(1,Int(ceil(canvasWidth*scale))), h = max(1,Int(ceil(size.height*scale)))
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location:range.location,length:range.length),path,nil)
+        var height = size.height
+        if continuous, let lines = CTFrameGetLines(frame) as? [CTLine], let last = lines.last {
+            // Stop at the natural baseline, not the bottom of a watch screen.
+            var origin = CGPoint.zero
+            CTFrameGetLineOrigins(frame,CFRange(location:lines.count-1,length:1),&origin)
+            var descent: CGFloat = 0
+            _ = CTLineGetTypographicBounds(last,nil,&descent,nil)
+            let end = NSMaxRange(range)
+            let paragraph = end == text.length || (end > 0 && text.character(at:end-1) == 10)
+            height = max(1,size.height-origin.y + descent + settings.lineSpacing +
+                         (paragraph ? settings.paragraphSpacing : 0))
+        }
+        let w = max(1,Int(ceil(canvasWidth*scale))), h = max(1,Int(ceil(height*scale)))
         guard let space = CGColorSpace(name:CGColorSpace.sRGB),
               let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
                                   space:space,bitmapInfo:CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
@@ -189,7 +204,7 @@ struct TextPager {
         ctx.translateBy(x:((CGFloat(w)-size.width*scale)/2).rounded(),y:0)
         ctx.scaleBy(x:scale,y:scale)
         ctx.textMatrix = .identity
-        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location:range.location,length:range.length),path,nil)
+        if continuous { ctx.translateBy(x:0,y:CGFloat(h)/scale-size.height) }
         if fullScreen { drawFullHeight(frame, in:ctx, scale:scale) }
         else { CTFrameDraw(frame,ctx) }
         return ctx.makeImage()

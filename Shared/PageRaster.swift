@@ -74,7 +74,7 @@ struct Paper {
     let full: CGImage
     let slices: [CGRect]
 
-    init(_ image: CGImage, viewport: CGSize, original: Bool, fullHeight: Bool = false) {
+    init(_ image: CGImage, viewport: CGSize, original: Bool, fullHeight: Bool = false, continuous: Bool = false) {
         full = image
         let w = image.width, h = image.height
         let rect = CGRect(x: 0, y: 0, width: w, height: h)
@@ -86,7 +86,14 @@ struct Paper {
         let gray = withExtendedLifetime(context) {
             Array(UnsafeBufferPointer(start: pixels.assumingMemoryBound(to: UInt8.self), count: w*h))
         }
-        slices = PaperLayout(width: w, height: h, gray: gray, aspect: viewport.height/viewport.width,fullHeight:fullHeight).strips
+        let layout = PaperLayout(width:w,height:h,gray:gray,aspect:viewport.height/viewport.width,fullHeight:fullHeight)
+        if continuous {
+            let rect = layout.content
+            let step = max(1,Int(rect.width*viewport.height/viewport.width))
+            slices = stride(from:Int(rect.minY),to:Int(rect.maxY),by:step).map { top in
+                CGRect(x:rect.minX,y:CGFloat(top),width:rect.width,height:min(CGFloat(step),rect.maxY-CGFloat(top)))
+            }
+        } else { slices = layout.strips }
     }
 }
 

@@ -123,6 +123,7 @@ private struct ReaderLayout: Equatable {
     let scale: CGFloat
     let original: Bool
     let immersive: Bool
+    let continuous: Bool
 }
 
 struct ReaderView: View {
@@ -141,6 +142,8 @@ struct ReaderView: View {
     @State private var fraction: CGFloat = 0
     @State private var motionDirection = 1
     @State private var dragBase: CGFloat?
+    @State private var coast: Task<Void,Never>?
+    @State private var lastTranslation: CGFloat = 0
     @State private var lowerCorner = true
     @State private var animating = false
     @State private var launchTap = false
@@ -185,7 +188,7 @@ struct ReaderView: View {
     private func content(_ size: CGSize) -> some View {
         let window = PDFWindow(screen:size,immersive:immersive,pdf:book.format == .pdf,settings:link.settings)
         let area = window.size
-        let spec = ReaderLayout(size:area,style:link.settings.layoutStyle,scale:scale,original:book.format == .pdf && original,immersive:immersive)
+        let spec = ReaderLayout(size:area,style:link.settings.layoutStyle,scale:scale,original:book.format == .pdf && original,immersive:immersive,continuous:touchMode == .scroll)
         return ZStack(alignment:.top) {
             (book.format == .pdf && (immersive || usePaperImage) ? Color.white : background).ignoresSafeArea()
             if let wallpaper = link.settings.wallpaper, let image = link.wallpaperImage {
@@ -210,8 +213,8 @@ struct ReaderView: View {
                 .gesture(SpatialTapGesture().onEnded { event in
                     switch ReaderTapZone.hit(event.location,in:size) {
                     case .menu: showMenu()
-                    case .previous: tapTurn(-1)
-                    case .next: tapTurn(1)
+                    case .previous: tapTurn(-1,viewport:area.height)
+                    case .next: tapTurn(1,viewport:area.height)
                     }
                 })
                 .highPriorityGesture(swipe(area))
@@ -229,12 +232,25 @@ struct ReaderView: View {
         .onChange(of:touchMode) { _,_ in resetTouch() }
         .onChange(of:spec,initial:true) { _,value in
             resetTouch()
-            session.layout(size:value.size,style:value.style,scale:value.scale,original:value.original,rounded:value.immersive)
+            session.layout(size:value.size,style:value.style,scale:value.scale,original:value.original,rounded:value.immersive,continuous:value.continuous)
         }
     }
 
     @ViewBuilder private func pageSurface(_ area: CGSize) -> some View {
-        if let current = session.page, let other = preview {
+        if touchMode == .scroll, let current = session.page {
+            let pages = session.visiblePages()
+            Canvas { context,size in
+                for tile in pages {
+                    guard let bitmap = tile.page.image else { continue }
+                    let width = CGFloat(bitmap.width), height = CGFloat(bitmap.height)
+                    let ratio = tile.page.original == nil ? 1/scale : min(size.width/width,tile.height/height)
+                    let y = (tile.y*scale).rounded()/scale
+                    let rect = CGRect(x:(size.width-width*ratio)/2,y:y+(tile.height-height*ratio)/2,
+                                      width:width*ratio,height:height*ratio)
+                    context.draw(Image(decorative:bitmap,scale:1,orientation:.up),in:rect)
+                }
+            }.frame(width:area.width,height:area.height).clipped().accessibilityLabel(Text(current.label))
+        } else if let current = session.page, let other = preview {
             PageMotion(current:current,other:other,mode:touchMode,direction:motionDirection,
                        fromBottom:lowerCorner,scale:scale,paper:book.format == .pdf ? .white : background,
                        progress:fraction)
@@ -314,6 +330,9 @@ struct ReaderView: View {
     }
 
     private func resetTouch() {
+        coast?.cancel()
+        coast = nil
+        lastTranslation = 0
         motionToken &+= 1
         animating = false
         launchTap = false
@@ -334,9 +353,13 @@ struct ReaderView: View {
         return true
     }
 
-    private func tapTurn(_ direction: Int) {
+    private func tapTurn(_ direction: Int, viewport: CGFloat) {
         guard !panel.blocksInput, !leaving, phase == .active else { return }
         if animating { finishImmediately() }
+        if touchMode == .scroll {
+            glide(CGFloat(direction)*max(20,viewport-12))
+            return
+        }
         if touchMode == .instant || reduceMotion { turn(direction); return }
         if preview != nil && direction != motionDirection {
             finishMotion(commit:false)
@@ -371,8 +394,19 @@ struct ReaderView: View {
         }
     }
 
-    private func strideFor(_ direction: Int) -> CGFloat {
-        touchMode == .scroll ? (session.page?.scrollStride(direction) ?? 1) : 1
+    private func glide(_ distance: CGFloat) {
+        coast?.cancel()
+        if reduceMotion { session.scroll(by:distance); return }
+        coast = Task { @MainActor in
+            var remaining = distance
+            for _ in 0..<25 {
+                guard !Task.isCancelled, !panel.blocksInput, phase == .active, abs(remaining) > 0.4 else { break }
+                let step = remaining * 0.19
+                session.scroll(by:step)
+                remaining -= step
+                do { try await Task.sleep(nanoseconds:16_666_667) } catch { return }
+            }
+        }
     }
 
     private func swipe(_ area: CGSize) -> some Gesture {
@@ -381,16 +415,23 @@ struct ReaderView: View {
                 guard !panel.blocksInput, phase == .active, !leaving, touchMode != .instant else { return }
                 let delta = value.translation
                 if value.startLocation.x <= 16 && delta.width > abs(delta.height) { return }
+                if touchMode == .scroll {
+                    guard abs(delta.height) > abs(delta.width) || lastTranslation != 0 else { return }
+                    coast?.cancel()
+                    session.scroll(by:lastTranslation-delta.height)
+                    lastTranslation = delta.height
+                    return
+                }
                 guard let move = touchMode.movement(delta,in:area) else { return }
                 if animating { finishImmediately() }
                 if dragBase == nil {
                     lowerCorner = value.startLocation.y >= area.height/2
-                    dragBase = fraction * CGFloat(motionDirection) * strideFor(motionDirection)
+                    dragBase = fraction * CGFloat(motionDirection)
                 }
                 let offset = (dragBase ?? 0) + move
                 let direction = offset < 0 ? -1 : 1
                 guard loadPreview(direction) else { return }
-                fraction = min(1,abs(offset)/strideFor(direction))
+                fraction = min(1,abs(offset))
             }
             .onEnded { value in
                 let delta = value.translation
@@ -400,6 +441,16 @@ struct ReaderView: View {
                     return
                 }
                 guard !animating, !panel.blocksInput, phase == .active, !leaving else { return }
+                if touchMode == .scroll {
+                    defer { lastTranslation = 0 }
+                    guard abs(delta.height) > abs(delta.width) || lastTranslation != 0 else { return }
+                    session.scroll(by:lastTranslation-delta.height)
+                    let projected = (delta.height-value.predictedEndTranslation.height)*0.60
+                    if !reduceMotion && abs(projected) > 2 {
+                        glide(max(-2.5*area.height,min(2.5*area.height,projected)))
+                    }
+                    return
+                }
                 let base = dragBase ?? 0
                 dragBase = nil
                 guard let move = touchMode.movement(delta,in:area) else {
@@ -409,25 +460,17 @@ struct ReaderView: View {
                 let offset = base + move
                 let predicted = touchMode.movement(value.predictedEndTranslation,in:area) ?? move
                 let direction = offset < 0 ? -1 : 1
-                let commit = touchMode.commits(offset/strideFor(direction),projected:base+predicted)
+                let commit = touchMode.commits(offset,projected:base+predicted)
                 if touchMode == .instant {
                     if commit { turn(direction) }
                     return
                 }
                 guard loadPreview(direction) else {
-                    if commit || (touchMode == .scroll && abs(move) > 0.15) { turn(direction) }
+                    if commit { turn(direction) }
                     return
                 }
-                fraction = min(1,abs(offset)/strideFor(direction))
-                if touchMode == .scroll {
-                    // Free vertical scroll. Preserve the partial offset across
-                    // drags and carry any remainder into the following page.
-                    if commit {
-                        let extra = abs(offset)-strideFor(direction)
-                        turn(direction)
-                        if extra > 0.002 && loadPreview(direction) { fraction = min(0.99,extra/strideFor(direction)) }
-                    } else if fraction < 0.002 { resetTouch() }
-                } else { finishMotion(commit:commit) }
+                fraction = min(1,abs(offset))
+                finishMotion(commit:commit)
             }
     }
 

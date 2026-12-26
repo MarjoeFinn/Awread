@@ -5,6 +5,10 @@ import Combine
 @MainActor
 final class ReadingSession: ObservableObject {
     @Published private(set) var page: ReaderPage?
+    @Published private(set) var scrollY: CGFloat = 0
+    private var pendingScroll: CGFloat = 0
+    private var viewport: CGFloat = 0
+    private var continuous = false
     private var position: ReadingPosition
     private let book: Book
     private let queue = DispatchQueue(label:"reader.raster",qos:.userInitiated)
@@ -24,17 +28,65 @@ final class ReadingSession: ObservableObject {
         position = Positions.load(book)
     }
 
-    func layout(size: CGSize, style: ReaderSettings, scale: CGFloat, original: Bool, rounded: Bool = false) {
+    func layout(size: CGSize, style: ReaderSettings, scale: CGFloat, original: Bool, rounded: Bool = false, continuous: Bool = false) {
         guard size.width > 32, size.height > 40 else { return }
+        self.continuous = continuous
+        viewport = size.height
+        pendingScroll = 0
+        scrollY = 0
         stopped = false
         epoch += 1
         active = nil
         cache.removeAll()
         order.removeAll()
         turns.removeAll()
-        engine = PageEngine(book:book,settings:style,size:size,scale:scale,originalPDF:original,rounded:rounded)
+        engine = PageEngine(book:book,settings:style,size:size,scale:scale,originalPDF:original,rounded:rounded,continuous:continuous)
         demand = position
         pump()
+    }
+
+    func height(_ frame: ReaderPage) -> CGFloat { frame.flowHeight > 0 ? frame.flowHeight : viewport }
+
+    func visiblePages() -> [(page:ReaderPage,y:CGFloat,height:CGFloat)] {
+        var output: [(ReaderPage,CGFloat,CGFloat)] = []
+        var y = -scrollY
+        var candidate = page
+        while let item = candidate, y < viewport, output.count < 32 {
+            let h = height(item)
+            output.append((item,y,h))
+            y += h
+            candidate = item.next.flatMap { cache[$0] }
+        }
+        return output
+    }
+
+    func scroll(by dy: CGFloat) {
+        guard continuous, !stopped, dy.isFinite, page != nil else { return }
+        pendingScroll = min(viewport*4,max(-viewport*4,pendingScroll+dy))
+        pump()
+    }
+
+    private func consumeScroll() {
+        while pendingScroll != 0, let current = page {
+            let y = scrollY + pendingScroll
+            let h = height(current)
+            if y >= h {
+                guard let key = current.next else { pendingScroll = 0; scrollY = max(0,h-viewport+12); return }
+                guard let next = cache[key] else { if active == nil { schedule(key) }; return }
+                pendingScroll = y-h
+                scrollY = 0
+                present(next)
+            } else if y < 0 {
+                guard let key = current.previous else { pendingScroll = 0; scrollY = 0; return }
+                guard let previous = cache[key] else { if active == nil { schedule(key) }; return }
+                pendingScroll = y
+                scrollY = height(previous)
+                present(previous)
+            } else {
+                pendingScroll = 0
+                scrollY = current.next == nil ? min(y,max(0,h-viewport+12)) : y
+            }
+        }
     }
 
     func preview(_ direction: Int) -> ReaderPage? {
@@ -45,6 +97,8 @@ final class ReadingSession: ObservableObject {
 
     func turn(_ direction: Int) {
         guard !stopped, page != nil else { return }
+        pendingScroll = 0
+        scrollY = 0
         // Preserve input arriving while a cold page is being prepared.
         if turns.count < 12 { turns.append(direction) }
         pump()
@@ -52,6 +106,8 @@ final class ReadingSession: ObservableObject {
 
     func turnByCrown(_ count: Int) {
         guard !stopped, page != nil, count != 0 else { return }
+        pendingScroll = 0
+        scrollY = 0
         // Coalesce one event. Do not animate through intermediate cached frames.
         let available = max(0,12 - turns.count)
         turns += Array(repeating:count > 0 ? 1 : -1,count:min(available,abs(count)))
@@ -60,6 +116,8 @@ final class ReadingSession: ObservableObject {
 
     func jump(_ p: ReadingPosition) {
         turns.removeAll()
+        scrollY = 0
+        pendingScroll = 0
         demand = p
         pump()
     }
@@ -104,6 +162,20 @@ final class ReadingSession: ObservableObject {
             guard let current = page, !turns.isEmpty else { break }
             demand = turns.removeFirst() > 0 ? current.next : current.previous
         }
+        if continuous {
+            consumeScroll()
+            guard active == nil, let current = page else { return }
+            var item = current
+            var y = height(item)-scrollY
+            for _ in 0..<(book.format == .pdf ? 5 : 28) where y < viewport*2.6 {
+                guard let key = item.next else { break }
+                guard let next = cache[key] else { schedule(key); return }
+                y += height(next)
+                item = next
+            }
+            if let key = current.previous, cache[key] == nil { schedule(key) }
+            return
+        }
         guard active == nil, let current = page else { return }
         // One speculative job at a time. A user request always wins the next slot.
         let afterNext = current.next.flatMap { cache[$0]?.next }
@@ -121,9 +193,25 @@ final class ReadingSession: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.epoch == token, !self.stopped else { return }
                 self.active = nil
+                if self.continuous { self.objectWillChange.send() }
                 self.cache[key] = result
                 self.order.append(key)
-                if self.order.count > 6 { self.cache.removeValue(forKey:self.order.removeFirst()) }
+                let limit = self.continuous ? (self.book.format == .pdf ? 7 : 32) : 6
+                if self.order.count > limit {
+                    var keep = Set<ReadingPosition>()
+                    if let current = self.page, self.continuous {
+                        if let prev = current.previous { keep.insert(prev) }
+                        var node: ReaderPage? = current
+                        for _ in 0..<(limit-2) {
+                            guard let key = node?.next else { break }
+                            keep.insert(key)
+                            node = self.cache[key]
+                        }
+                    }
+                    if let i = self.order.firstIndex(where:{ !keep.contains($0) }) {
+                        self.cache.removeValue(forKey:self.order.remove(at:i))
+                    }
+                }
                 self.pump()
             }
         }
