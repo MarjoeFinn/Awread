@@ -8,11 +8,13 @@ struct TextPager {
     private let framesetter: CTFramesetter
     private let path: CGPath
     private let fullScreen: Bool
+    private let canvasWidth: CGFloat
     let size: CGSize
     let settings: ReaderSettings
 
     init(_ string: String, size: CGSize, settings: ReaderSettings, rounded: Bool = false) {
         self.fullScreen = rounded
+        self.canvasWidth = max(20,size.width)
         self.text = string as NSString
         self.size = CGSize(width: max(20,size.width-2*settings.margin),height: rounded ? max(24,size.height) : max(24,size.height-2*settings.margin))
         self.settings = settings
@@ -97,11 +99,15 @@ struct TextPager {
 
     func render(_ index: Int, scale: CGFloat = 2) -> CGImage? {
         let range = ranges[min(max(index,0),ranges.count-1)]
-        let bg = settings.theme.background
-        let w = max(1,Int(ceil(size.width*scale))), h = max(1,Int(ceil(size.height*scale)))
-        guard let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        // Only render ink. The watch draws one continuous background under the
+        // entire viewport, including the margins and the curved corners.
+        let w = max(1,Int(ceil(canvasWidth*scale))), h = max(1,Int(ceil(size.height*scale)))
+        guard let space = CGColorSpace(name:CGColorSpace.sRGB),
+              let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
+                                  space:space,bitmapInfo:CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.clear(CGRect(x:0,y:0,width:w,height:h))
+        ctx.translateBy(x:((CGFloat(w)-size.width*scale)/2).rounded(),y:0)
         ctx.scaleBy(x:scale,y:scale)
-        ctx.setFillColor(CGColor(red:bg.0,green:bg.1,blue:bg.2,alpha:1)); ctx.fill(CGRect(origin:.zero,size:size))
         ctx.textMatrix = .identity
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location:range.location,length:range.length),path,nil)
         if fullScreen { drawFullHeight(frame, in:ctx, scale:scale) }
@@ -124,16 +130,23 @@ struct TextPager {
             return
         }
         let top = ink[first].maxY, bottom = ink[last].minY
-        let moveTop = size.height - top
-        let moveBottom = -bottom
+        // Protect edge strokes from raster rounding without reserving a row.
+        let pixel = 1 / scale
+        let moveTop = size.height - pixel - top
+        let moveBottom = pixel - bottom
         // Preserve a sparse final paragraph rather than stretching two lines across the display.
         let fill = last > first && top-bottom >= size.height*0.68
         for i in lines.indices {
             let fraction = fill ? min(1,max(0,CGFloat(i-first)/CGFloat(last-first))) : 0
             let shift = moveTop + (moveBottom-moveTop)*fraction
             let baseline = ((origins[i].y + shift)*scale).rounded()/scale
-            ctx.textPosition = CGPoint(x:origins[i].x,y:baseline)
+            // CTLineDraw may mutate the text matrix. All lines start with the
+            // same transform. Only the baseline and horizontal origin change.
+            ctx.saveGState()
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x:(origins[i].x*scale).rounded()/scale,y:baseline)
             CTLineDraw(lines[i],ctx)
+            ctx.restoreGState()
         }
     }
 }
