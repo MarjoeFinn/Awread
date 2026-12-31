@@ -35,6 +35,13 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
             UserDefaults.standard.removeObject(forKey:key)
         }
         #endif
+        #if os(iOS)
+        do {
+            var recovered = shelf
+            try ImportJournal.recover(into:&recovered)
+            shelf = recovered
+        } catch { self.error = "恢复上次导入目录失败，稍后将重试。"+error.localizedDescription }
+        #endif
         // Retry interrupted cleanup after an offline restart.
         if !shelf.deleted.isEmpty {
             let ids = shelf.deleted
@@ -98,7 +105,7 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
             let dir = URL.applicationSupportDirectory.appendingPathComponent("ShelfOutbox",isDirectory:true)
             try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
             let url = dir.appendingPathComponent(UUID().uuidString+".json")
-            try JSONEncoder().encode(shelf).write(to:url,options:.atomic)
+            try JSONEncoder().encode(shelf.forTransfer).write(to:url,options:.atomic)
             session.transferFile(url,metadata:["shelfIndex":1])
         } catch { self.error = error.localizedDescription }
     }

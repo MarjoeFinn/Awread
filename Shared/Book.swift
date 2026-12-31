@@ -127,8 +127,15 @@ enum BookFiles {
         let data = try JSONEncoder().encode(book)
         guard data.count <= maxBookBytes else { throw ReaderError.tooLarge }
         let target = try url(book.id)
+        let metadata = try metaURL(book.id)
         try data.write(to: target, options: .atomic)
-        try JSONEncoder().encode(book.summary).write(to:metaURL(book.id),options:.atomic)
+        do { try JSONEncoder().encode(book.summary).write(to:metadata,options:.atomic) }
+        catch {
+            if !FileManager.default.fileExists(atPath:metadata.path) {
+                try? FileManager.default.removeItem(at:target)
+            }
+            throw error
+        }
         return target
     }
     static func read(_ url: URL) throws -> Book {

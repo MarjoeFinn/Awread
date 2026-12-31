@@ -264,12 +264,90 @@ private final class XHTMLText: NSObject, XMLParserDelegate {
 import libarchive
 
 enum BatchError: LocalizedError {
-    case archive, password, budget
+    case archive, password, budget, oversized, storage, stopped
     var errorDescription: String? {
         switch self {
         case .archive: return "压缩包损坏或格式不支持"
         case .password: return "不支持加密压缩包"
-        case .budget: return "本次导入超出文件数或解压大小限制"
+        case .budget: return "超出导入限制（20 万项、64 级目录、3 层内嵌包或累计提取 240 GiB）"
+        case .oversized: return "单个压缩包上限为 60 GiB"
+        case .storage: return "手机可用空间不足，已停止导入并保留已完成的书。"
+        case .stopped: return "已停止导入"
+        }
+    }
+}
+
+/// Append the placement before writing its book. On a cold launch, only complete
+/// book/meta pairs without an existing placement can be recovered.
+final class ImportJournal {
+    private struct Record: Codable {
+        let book: BookSummary
+        let path: [String]
+    }
+    private let output: FileHandle
+    let file: URL
+    let scratch: URL
+    static var directory: URL { URL.applicationSupportDirectory.appendingPathComponent("ShelfImports",isDirectory:true) }
+
+    init(destination: UUID?, directory: URL = ImportJournal.directory) throws {
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+        let name = (destination?.uuidString ?? "root") + "_" + UUID().uuidString + ".pending"
+        file = directory.appendingPathComponent(name)
+        scratch = Self.scratchFolder(for:file)
+        try Data().write(to:file)
+        try FileManager.default.createDirectory(at:scratch,withIntermediateDirectories:true)
+        output = try FileHandle(forWritingTo:file)
+    }
+
+    func append(_ book:BookSummary,path:[String]) throws {
+        var line = try JSONEncoder().encode(Record(book:book,path:path))
+        line.append(10)
+        try output.write(contentsOf:line)
+    }
+
+    static func scratchFolder(for journal:URL) -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("WristReader-" + journal.lastPathComponent,isDirectory:true)
+    }
+
+    func finish() {
+        try? output.close()
+        try? FileManager.default.removeItem(at:scratch)
+        try? FileManager.default.removeItem(at:file)
+    }
+
+    static func replay(_ file: URL, into index: inout ShelfIndex) throws -> Int {
+        let root = file.lastPathComponent.split(separator:"_").first.flatMap { UUID(uuidString:String($0)) }
+        let records = try Data(contentsOf:file,options:.mappedIfSafe)
+        let dir = try BookFiles.folder()
+        var saved = [(BookSummary,[String])]()
+        let fm = FileManager.default
+        for line in records.split(separator:10) {
+            guard let row = try? JSONDecoder().decode(Record.self,from:line) else { continue }
+            let id = row.book.id
+            guard !index.deleted.contains(id), index.locations[id] == nil else { continue }
+            let url = dir.appendingPathComponent(id.uuidString+".json")
+            guard fm.fileExists(atPath:url.path) else { continue }
+            guard fm.fileExists(atPath:dir.appendingPathComponent(id.uuidString+".meta").path) else {
+                try? fm.removeItem(at:url)
+                continue
+            }
+            saved.append((row.book,row.path))
+        }
+        if !saved.isEmpty { index.importTree([],books:saved,under:root) }
+        return saved.count
+    }
+
+    static func recover(into index: inout ShelfIndex) throws {
+        guard FileManager.default.fileExists(atPath:directory.path) else { return }
+        for file in try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil)
+            where file.pathExtension == "pending" {
+            try? FileManager.default.removeItem(at:scratchFolder(for:file))
+            var next = index
+            if try replay(file,into:&next) > 0 {
+                try next.persist()
+                index = next
+            }
+            try FileManager.default.removeItem(at:file)
         }
     }
 }
@@ -280,39 +358,121 @@ struct BookBatch {
     static let archives: Set<String> = ["zip","rar","7z","tar","tgz","gz","bz2","xz"]
     var directories = Set<[String]>()
     var imported = [(BookSummary,[String])]()
-    var failures = [String]()
-    private var remaining = 1024*1024*1024
+    private(set) var failures = [String]()
+    private(set) var failureCount = 0
+    private(set) var stopped = false
+    private(set) var expanded: Int64 = 0
+    private(set) var savedBytes: Int64 = 0
+    static let archiveLimit: Int64 = 60 * 1024 * 1024 * 1024
+    static let expandedLimit = archiveLimit * 4
+    static let entryLimit = 200_000
+    var needsManualTransfer: Bool { imported.count > 200 || savedBytes > 512*1024*1024 }
     private var entries = 0
     private let encoding: TXTEncoding
+    private var journal: ImportJournal?
+    private var report: ((Int,Int,Int64) -> Void)?
+    private var lastReport = 0.0
+    private var spaceLeft: Int64 = 0
+    private var checkedAt: Int64 = -1
+    private let freeBytes: () throws -> Int64
 
-    init(encoding: TXTEncoding) { self.encoding = encoding }
+    init(encoding: TXTEncoding, freeBytes: @escaping () throws -> Int64 = BookBatch.availableBytes) {
+        self.encoding = encoding
+        self.freeBytes = freeBytes
+    }
+
+    static func validateArchiveLength(_ length: Int?) throws {
+        guard let length, length >= 0 else { throw BatchError.archive }
+        guard Int64(length) <= archiveLimit else { throw BatchError.oversized }
+    }
+
+    static func availableBytes() throws -> Int64 {
+        let fm = FileManager.default
+        let stats = try fm.attributesOfFileSystem(forPath:fm.temporaryDirectory.path)
+        guard let n = stats[.systemFreeSize] as? NSNumber else { throw BatchError.storage }
+        return n.int64Value
+    }
+
+    private mutating func checkSpace(_ amount: Int64) throws {
+        let written = expanded + savedBytes
+        if checkedAt < 0 || written - checkedAt >= 64*1024*1024 || amount > spaceLeft - (written - checkedAt) {
+            spaceLeft = try freeBytes() - 256*1024*1024
+            checkedAt = written
+            guard amount <= spaceLeft else { throw BatchError.storage }
+        }
+    }
+
+    private mutating func tick() throws {
+        if Task.isCancelled { throw BatchError.stopped }
+        guard let report else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastReport >= 0.35 {
+            lastReport = now
+            report(entries,imported.count,expanded)
+        }
+    }
+    private mutating func nextEntry() throws {
+        entries += 1
+        guard entries <= Self.entryLimit else { throw BatchError.budget }
+        try tick()
+    }
+    private mutating func charge(_ count:Int) throws {
+        try tick()
+        guard count >= 0, Int64(count) <= Self.expandedLimit - expanded else { throw BatchError.budget }
+        try checkSpace(Int64(count))
+        expanded += Int64(count)
+    }
+    private mutating func record(_ message:String) {
+        failureCount += 1
+        if failures.count < 6 { failures.append(String(message.prefix(300))) }
+    }
+    private mutating func handleFailure(_ error:Error, file:String) throws {
+        switch error {
+        case BatchError.budget, BatchError.stopped, BatchError.storage: throw error
+        case CocoaError.fileWriteOutOfSpace: throw BatchError.storage
+        default: record(file+"："+error.localizedDescription)
+        }
+    }
 
     static func components(_ name: String) -> [String]? {
         let path = name.replacingOccurrences(of:"\\",with:"/")
-        guard !path.hasPrefix("/"), !path.contains("\0") else { return nil }
+        guard path.utf8.count <= 4096, !path.hasPrefix("/"), !path.contains("\0") else { return nil }
         let parts = path.split(separator:"/").filter { $0 != "." }.map(String.init)
         guard !parts.isEmpty, parts.count <= 64,
               !parts.contains(where:{ $0.hasPrefix(".") || $0 == "__MACOSX" || $0.contains(":") }) else { return nil }
         return parts
     }
 
-    mutating func load(_ urls: [URL]) {
+    mutating func load(_ urls: [URL], journal: ImportJournal? = nil, progress: ((Int,Int,Int64) -> Void)? = nil) {
+        report = progress
+        self.journal = journal
+        defer { report = nil; self.journal = nil }
         for url in urls {
+            if Task.isCancelled { stopped = true; break }
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             do {
-                let before = imported.count, errors = failures.count
+                let before = imported.count, errors = failureCount
                 try visit(url,path:[])
-                if before == imported.count && errors == failures.count {
-                    failures.append(url.lastPathComponent+"：未找到 TXT、EPUB 或 PDF")
+                if before == imported.count && errors == failureCount {
+                    record(url.lastPathComponent+"：未找到 TXT、EPUB 或 PDF")
                 }
-            } catch { failures.append(url.lastPathComponent+"："+error.localizedDescription) }
+            } catch {
+                do { try handleFailure(error,file:url.lastPathComponent) }
+                catch {
+                    stopped = true
+                    if case BatchError.stopped = error { break }
+                    failures.insert(error.localizedDescription,at:0)
+                    failureCount += 1
+                    break
+                }
+            }
         }
     }
 
     private mutating func visit(_ url: URL, path: [String]) throws {
-        entries += 1
-        guard entries <= 20000, path.count < 64 else { throw BatchError.budget }
+        try nextEntry()
+        guard path.count < 64 else { throw BatchError.budget }
         let info = try url.resourceValues(forKeys:[.isDirectoryKey,.isRegularFileKey,.isSymbolicLinkKey])
         guard info.isSymbolicLink != true else { return }
         let ext = url.pathExtension.lowercased()
@@ -322,8 +482,7 @@ struct BookBatch {
             let files = try FileManager.default.contentsOfDirectory(at:url,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey],options:.skipsHiddenFiles)
             for file in files.sorted(by:{ $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) where file.lastPathComponent != "__MACOSX" {
                 do { try visit(file,path:child) }
-                catch BatchError.budget { throw BatchError.budget }
-                catch { failures.append(file.lastPathComponent+"："+error.localizedDescription) }
+                catch { try handleFailure(error,file:file.lastPathComponent) }
             }
         } else if info.isRegularFile == true {
             if Self.formats.contains(ext) { try save(url,path:path,title:nil) }
@@ -334,7 +493,9 @@ struct BookBatch {
     }
 
     private mutating func save(_ url: URL, path: [String], title: String?) throws {
-        let summary = try autoreleasepool { () throws -> BookSummary in
+        try tick()
+        try checkSpace(Int64(BookFiles.maxBookBytes))
+        let (summary,bytes) = try autoreleasepool { () throws -> (BookSummary,Int64) in
             var artwork: Data?
             var book = try BookImporter.load(url,txtEncoding:encoding) { artwork = $0 }
             if let title, book.format != .epub || book.title == url.deletingPathExtension().lastPathComponent {
@@ -343,16 +504,21 @@ struct BookBatch {
                     book.chapters[0].title = title
                 }
             }
-            _ = try BookFiles.save(book)
+            if Task.isCancelled { throw BatchError.stopped }
+            try journal?.append(book.summary,path:path)
+            let stored = try BookFiles.save(book)
             if let artwork { ShelfCovers.store(artwork,for:book.id) }
-            return book.summary
+            let size = (try? stored.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? BookFiles.maxBookBytes
+            return (book.summary,Int64(size))
         }
+        savedBytes += bytes
         imported.append((summary,path))
     }
 
     private mutating func expand(_ url: URL, path: [String], depth: Int) throws {
         guard depth <= 3, path.count <= 64 else { throw BatchError.budget }
-        directories.insert(path)
+        try Self.validateArchiveLength(url.resourceValues(forKeys:[.fileSizeKey]).fileSize)
+        try tick()
         if url.pathExtension.lowercased() == "zip" {
             try expandZip(url,path:path,depth:depth)
             return
@@ -367,13 +533,13 @@ struct BookBatch {
         archive_read_support_filter_xz(handle)
         archive_read_support_filter_bzip2(handle)
         guard url.path.withCString({ archive_read_open_filename(handle,$0,65536) }) == ARCHIVE_OK else { throw BatchError.archive }
-        var buffer = [UInt8](repeating:0,count:65536)
+        directories.insert(path)
+        var buffer = [UInt8](repeating:0,count:256*1024)
         while true {
             var entry: OpaquePointer?
             let status = archive_read_next_header(handle,&entry)
             if status == ARCHIVE_EOF { break }
-            entries += 1
-            guard entries <= 20000 else { throw BatchError.budget }
+            try nextEntry()
             guard status == ARCHIVE_OK || status == ARCHIVE_WARN, let item = entry else { throw BatchError.archive }
             guard archive_entry_is_encrypted(item) == 0 else { throw BatchError.password }
             var name: String?
@@ -388,7 +554,7 @@ struct BookBatch {
                 }
                 name = String(decoding:units,as:UTF32.self)
             }
-            guard let name else { failures.append("无法读取压缩包内文件名"); continue }
+            guard let name else { record("无法读取压缩包内文件名"); continue }
             guard let parts = Self.components(name), let leaf = parts.last else { continue }
             let kind = UInt32(archive_entry_filetype(item))
             guard path.count + parts.count <= 65 else { throw BatchError.budget }
@@ -397,30 +563,32 @@ struct BookBatch {
             let ext = (leaf as NSString).pathExtension.lowercased()
             let nested = Self.archives.contains(ext)
             guard nested || Self.formats.contains(ext) else { continue }
-            let cap = nested ? 256*1024*1024 : BookFiles.maxInputBytes
-            if archive_entry_size(item) > Int64(cap) { failures.append(leaf+"：文件过大"); continue }
-            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+            let cap = nested ? Self.archiveLimit : Int64(BookFiles.maxInputBytes)
+            let declared = archive_entry_size(item)
+            if declared > cap { record(leaf+(nested ? "：超过 60 GiB" : "：单本超过 80 MiB")); continue }
+            guard declared <= Self.expandedLimit - expanded else { throw BatchError.budget }
+            try checkSpace(max(0,declared))
+            let temp = (journal?.scratch ?? FileManager.default.temporaryDirectory).appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
             defer { try? FileManager.default.removeItem(at:temp) }
             try Data().write(to:temp)
             let file = try FileHandle(forWritingTo:temp)
             defer { try? file.close() }
-            var size = 0
+            var size: Int64 = 0
             while true {
                 let count = buffer.withUnsafeMutableBytes { archive_read_data(handle,$0.baseAddress,$0.count) }
                 if count == 0 { break }
                 guard count > 0 else { throw BatchError.archive }
-                guard count <= remaining, count <= cap-size else { throw BatchError.budget }
-                remaining -= count
-                size += count
-                try file.write(contentsOf:Data(buffer.prefix(count)))
+                guard Int64(count) <= cap - size else { throw BatchError.budget }
+                try charge(count)
+                size += Int64(count)
+                try autoreleasepool { try file.write(contentsOf:Data(buffer.prefix(count))) }
             }
             let parent = path + Array(parts.dropLast())
             let title = (leaf as NSString).deletingPathExtension
             do {
                 if nested { try expand(temp,path:parent+[title],depth:depth+1) }
                 else { try save(temp,path:parent,title:title) }
-            } catch BatchError.budget { throw BatchError.budget }
-            catch { failures.append(leaf+"："+error.localizedDescription) }
+            } catch { try handleFailure(error,file:leaf) }
         }
     }
 
@@ -428,9 +596,9 @@ struct BookBatch {
     /// C locale to convert UTF-8 paths. Older Chinese ZIPs often omit bit 11.
     private mutating func expandZip(_ url: URL, path: [String], depth: Int) throws {
         let archive = try Archive(url:url,accessMode:.read)
+        directories.insert(path)
         for entry in archive {
-            entries += 1
-            guard entries <= 20000 else { throw BatchError.budget }
+            try nextEntry()
             var name = entry.path(using:.utf8)
             if name.isEmpty, let gb = TXTEncoding.gb18030.encoding { name = entry.path(using:gb) }
             if name.isEmpty { name = entry.path }
@@ -441,22 +609,26 @@ struct BookBatch {
             let ext = (leaf as NSString).pathExtension.lowercased()
             let nested = Self.archives.contains(ext)
             guard nested || Self.formats.contains(ext) else { continue }
-            let cap = nested ? 256*1024*1024 : BookFiles.maxInputBytes
-            guard entry.uncompressedSize <= UInt64(cap) else { failures.append(leaf+"：文件过大"); continue }
-            guard entry.uncompressedSize <= UInt64(remaining) else { throw BatchError.budget }
-            remaining -= Int(entry.uncompressedSize)
-            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+            let cap = nested ? Self.archiveLimit : Int64(BookFiles.maxInputBytes)
+            guard entry.uncompressedSize <= UInt64(cap) else {
+                record(leaf+(nested ? "：超过 60 GiB" : "：单本超过 80 MiB"))
+                continue
+            }
+            guard entry.uncompressedSize <= UInt64(Self.expandedLimit - expanded) else { throw BatchError.budget }
+            try checkSpace(Int64(entry.uncompressedSize))
+            let temp = (journal?.scratch ?? FileManager.default.temporaryDirectory).appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
             defer { try? FileManager.default.removeItem(at:temp) }
             do {
                 try Data().write(to:temp)
                 let file = try FileHandle(forWritingTo:temp)
                 do {
                     defer { try? file.close() }
-                    var left = Int(entry.uncompressedSize)
-                    let crc = try archive.extract(entry) { chunk in
-                        guard chunk.count <= left else { throw BatchError.archive }
-                        left -= chunk.count
-                        try file.write(contentsOf:chunk)
+                    var left = Int64(entry.uncompressedSize)
+                    let crc = try archive.extract(entry,bufferSize:256*1024) { chunk in
+                        guard Int64(chunk.count) <= left else { throw BatchError.archive }
+                        try charge(chunk.count)
+                        left -= Int64(chunk.count)
+                        try autoreleasepool { try file.write(contentsOf:chunk) }
                     }
                     guard left == 0, crc == entry.checksum else { throw BatchError.archive }
                 }
@@ -464,8 +636,7 @@ struct BookBatch {
                 let title = (leaf as NSString).deletingPathExtension
                 if nested { try expand(temp,path:parent+[title],depth:depth+1) }
                 else { try save(temp,path:parent,title:title) }
-            } catch BatchError.budget { throw BatchError.budget }
-            catch { failures.append(leaf+"："+error.localizedDescription) }
+            } catch { try handleFailure(error,file:leaf) }
         }
     }
 }

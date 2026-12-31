@@ -65,8 +65,59 @@ struct ShelfIndex: Codable, Equatable {
         for id in ids { locations.removeValue(forKey:id) }
     }
 
+    // Keep these IDs on the phone only. The watch retains the original paths.
+    private var localFolders: Set<UUID>?
+    var forTransfer: Self {
+        var copy = self
+        copy.localFolders = nil
+        return copy
+    }
+    struct Branch: Equatable {
+        let roots: [UUID:Folder]
+        let nodes: Set<UUID>
+        let books: Set<UUID>
+        let onPhone: Set<UUID>
+    }
+
+    // Traverse once, including empty descendants and placements for watch-only books.
+    func branch(_ ids: Set<UUID>, localBooks: Set<UUID>) -> Branch? {
+        guard !ids.isEmpty, ids.allSatisfy({ live($0) != nil }) else { return nil }
+        let roots = folders.filter { ids.contains($0.key) }
+        var children = [UUID:[UUID]]()
+        for node in folders.values where !node.removed {
+            if let parent = node.parent { children[parent,default:[]].append(node.id) }
+        }
+        var nodes = Set<UUID>()
+        var pending = Array(ids)
+        while let next = pending.popLast() {
+            guard nodes.insert(next).inserted else { continue }
+            pending.append(contentsOf:children[next] ?? [])
+        }
+        var books = Set<UUID>()
+        for (key,location) in locations {
+            if let parent = location.folder, nodes.contains(parent) { books.insert(key) }
+        }
+        return Branch(roots:roots,nodes:nodes,books:books,onPhone:books.intersection(localBooks))
+    }
+
+    mutating func removeBranch(_ branch: Branch, everywhere: Bool) {
+        if !everywhere {
+            localFolders = (localFolders ?? []).union(branch.nodes)
+            return
+        }
+        eraseEverywhere(branch.books)
+        let now = Date().timeIntervalSince1970
+        for id in branch.nodes {
+            guard var node = folders[id] else { continue }
+            node.removed = true
+            node.stamp = max(now,node.stamp.nextUp)
+            folders[id] = node
+        }
+        localFolders?.subtract(branch.nodes)
+    }
+
     func live(_ key: UUID?) -> UUID? {
-        guard let id = key, let node = folders[id], !node.removed else { return nil }
+        guard let id = key, let node = folders[id], !node.removed, localFolders?.contains(id) != true else { return nil }
         return id
     }
     func name(_ key: UUID?) -> String {
@@ -77,7 +128,7 @@ struct ShelfIndex: Codable, Equatable {
         return live(folders[id]?.parent)
     }
     func children(_ id: UUID?) -> [Folder] {
-        folders.values.filter { !$0.removed && parent($0.id) == live(id) }
+        folders.values.filter { live($0.id) != nil && parent($0.id) == live(id) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
     func folder(of book: UUID) -> UUID? { live(locations[book]?.folder) }
@@ -86,7 +137,7 @@ struct ShelfIndex: Codable, Equatable {
         input.trimmingCharacters(in:.whitespacesAndNewlines).precomposedStringWithCanonicalMapping
     }
     func match(_ title: String, under parent: UUID?) -> UUID? {
-        folders.values.first { !$0.removed && self.parent($0.id) == live(parent) &&
+        folders.values.first { live($0.id) != nil && self.parent($0.id) == live(parent) &&
             $0.name.localizedCaseInsensitiveCompare(title) == .orderedSame }?.id
     }
     @discardableResult mutating func ensure(_ names:[String], under parent:UUID?) -> UUID? {
@@ -117,7 +168,7 @@ struct ShelfIndex: Codable, Equatable {
     mutating func importTree(_ directories: Set<[String]>, books: [(BookSummary,[String])], under root: UUID?) {
         struct Key: Hashable { let parent: UUID?; let name: String }
         var lookup = [Key:UUID]()
-        for node in folders.values where !node.removed {
+        for node in folders.values where live(node.id) != nil {
             lookup[Key(parent:parent(node.id),name:node.name)] = node.id
         }
         let start = live(root)
@@ -172,8 +223,26 @@ struct ShelfIndex: Codable, Equatable {
         folders[id] = node
     }
     mutating func merge(_ other: Self) {
-        for (id,entry) in other.folders where entry.stamp > (folders[id]?.stamp ?? -1) {
+        for (id,entry) in other.folders {
+            // A removed UUID is never reused. A late offline rename cannot revive it.
+            if let existing = folders[id] {
+                if existing.removed != entry.removed {
+                    if existing.removed { continue }
+                } else if existing.stamp >= entry.stamp { continue }
+            }
             folders[id] = entry
+        }
+        if var hidden = localFolders, !hidden.isEmpty {
+            // A newly synced subfolder must not leak out to the phone root.
+            var byParent = [UUID:[UUID]]()
+            for node in folders.values where !node.removed {
+                if let parent = node.parent { byParent[parent,default:[]].append(node.id) }
+            }
+            var stack = Array(hidden)
+            while let id = stack.popLast() {
+                for child in byParent[id] ?? [] where hidden.insert(child).inserted { stack.append(child) }
+            }
+            localFolders = hidden
         }
         eraseEverywhere(other.deleted.subtracting(deleted))
         for (id,entry) in other.locations where !deleted.contains(id) && entry.stamp > (locations[id]?.stamp ?? -1) {

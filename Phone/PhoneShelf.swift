@@ -185,7 +185,7 @@ private final class ShelfResultCache {
 }
 
 private enum ShelfSheet: Identifiable {
-    case create, rename(ShelfIndex.Folder), move(Set<UUID>), delete(Set<UUID>)
+    case create, rename(ShelfIndex.Folder), move(Set<UUID>), delete(Set<UUID>, ShelfIndex.Branch? = nil)
     var id: String {
         switch self {
         case .create: return "create"
@@ -208,12 +208,16 @@ struct PhoneShelf: View {
     @State private var subtree = false
     @State private var selecting = false
     @State private var selected = Set<UUID>()
+    @State private var booksOnly = false
+    @State private var selectedFolders = Set<UUID>()
     @State private var sheet: ShelfSheet?
     @State private var removing: ShelfIndex.Folder?
     @State private var importing = false
     @State private var folderPicker = false
     @State private var encoding = TXTEncoding.automatic
     @State private var busy = false
+    @State private var importJob: Task<BookBatch,Never>?
+    @State private var importID: UUID?
     @State private var status: String?
     @State private var error: String?
     private var folder: UUID? { link.shelf.live(current) }
@@ -238,8 +242,8 @@ struct PhoneShelf: View {
     }
 
     private var shelfPage: some View {
-        let result = resultCache.resolve(all:library.books,index:link.shelf,current:folder,query:query,includeChildren:subtree,order:order)
-        let title: String = selecting ? "已选 \(selected.count) 本" : link.shelf.name(folder)
+        let result = resultCache.resolve(all:library.books,index:link.shelf,current:folder,query:query,includeChildren:selecting ? booksOnly : subtree,order:order)
+        let title = selecting ? selectionTitle(result) : link.shelf.name(folder)
         return VStack(spacing:0) {
             pathBar
             searchBar
@@ -250,7 +254,9 @@ struct PhoneShelf: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { controls(result) }
         .safeAreaInset(edge:.bottom) { if selecting { actionBar(result) } }
-        .onChange(of:query) { _,_ in selected.removeAll() }
+        .onChange(of:query) { _,_ in clearChecks() }
+        .onChange(of:folder) { _,_ in clearChecks() }
+        .onChange(of:link.shelf) { _,_ in selectedFolders.formIntersection(visibleFolders) }
         .onChange(of:result.ids) { _,ids in selected.formIntersection(ids) }
     }
 
@@ -265,10 +271,10 @@ struct PhoneShelf: View {
                 finishSelection()
                 status = "已移动 \(ids.count) 本"
             }
-        case .delete(let ids):
-            DeleteBooksPanel(count:ids.count) { both in
+        case .delete(let ids, let branch):
+            DeleteBooksPanel(count:ids.count,branch:branch) { both in
                 sheet = nil
-                remove(ids,everywhere:both)
+                remove(ids,everywhere:both,branch:branch)
             }
         }
     }
@@ -315,7 +321,13 @@ struct PhoneShelf: View {
         HStack {
             if busy { ProgressView().controlSize(.small) }
             Text(status ?? "正在处理…").font(.footnote).frame(maxWidth:.infinity,alignment:.leading)
-            if !busy {
+            if let job = importJob {
+                Button("停止",role:.destructive) {
+                    importID = nil
+                    job.cancel()
+                    status = "正在停止，保留已导入的书…"
+                }.disabled(importID == nil)
+            } else if !busy {
                 Button { status = nil } label: { Image(systemName:"xmark.circle.fill") }.accessibilityLabel("关闭提示")
             }
         }.foregroundStyle(.secondary).padding(.horizontal).padding(.vertical,8)
@@ -324,9 +336,12 @@ struct PhoneShelf: View {
     @ToolbarContentBuilder private func controls(_ result: ShelfResults) -> some ToolbarContent {
         ToolbarItem(placement:.topBarLeading) {
             if selecting {
-                Button(!selected.isEmpty && selected == result.ids ? "取消全选" : "全选") {
-                    selected = selected == result.ids ? [] : result.ids
-                }.disabled(busy || result.books.isEmpty)
+                let folders = visibleFolders
+                let all = selected == result.ids && selectedFolders == folders
+                Button(all ? "取消全选" : "全选") {
+                    selected = all ? [] : result.ids
+                    selectedFolders = all ? [] : folders
+                }.disabled(busy || (result.ids.isEmpty && folders.isEmpty))
             } else {
                 Menu {
                     Picker("显示方式",selection:$grid) {
@@ -352,6 +367,7 @@ struct PhoneShelf: View {
                     Button { sheet = .create } label: { Label("新建文件夹",systemImage:"folder") }
                     Toggle("导入后自动发送到手表",isOn:$autoSend)
                     Text("导入到 · "+link.shelf.name(folder))
+                    Text("单个压缩包最大 60 GiB")
                 } label: { Image(systemName:"plus") }.disabled(busy).accessibilityLabel("导入与新建")
             }
             Button(selecting ? "完成" : "选择") {
@@ -360,15 +376,38 @@ struct PhoneShelf: View {
         }
     }
 
+    private func selectionTitle(_ result:ShelfResults) -> String {
+        guard !selectedFolders.isEmpty else { return "已选 \(selected.count) 本" }
+        let count = selectedFolders.reduce(selected.count) { $0 + (result.counts[$1] ?? 0) }
+        return "\(selectedFolders.count) 个分类 · 共 \(count) 本"
+    }
+
+    private var visibleFolders: Set<UUID> {
+        query.allSatisfy({ $0.isWhitespace }) && !booksOnly ? Set(link.shelf.children(folder).map(\.id)) : []
+    }
+
     private func actionBar(_ result: ShelfResults) -> some View {
         let ids = selected.intersection(result.ids)
         return HStack {
-            Button { transmit(result.books.filter { ids.contains($0.id) }) } label: { Label("发送",systemImage:"applewatch") }
+            if selectedFolders.isEmpty {
+                Button { transmit(result.books.filter { ids.contains($0.id) }) } label: { Label("发送",systemImage:"applewatch") }
+                Spacer()
+                Button { sheet = .move(ids) } label: { Label("移动",systemImage:"folder") }
+            } else {
+                Text("包含所选分类下的全部书籍和子目录").font(.footnote).foregroundStyle(.secondary)
+            }
             Spacer()
-            Button { sheet = .move(ids) } label: { Label("移动",systemImage:"folder") }
-            Spacer()
-            Button(role:.destructive) { sheet = .delete(ids) } label: { Label("删除",systemImage:"trash") }
-        }.disabled(ids.isEmpty || busy).padding().background(.regularMaterial)
+            Button(role:.destructive) {
+                if selectedFolders.isEmpty { sheet = .delete(ids) }
+                else if let branch = deletionPlan(selectedFolders) {
+                    sheet = .delete(ids.union(branch.onPhone),branch)
+                }
+            } label: { Label("删除",systemImage:"trash") }
+        }.disabled((ids.isEmpty && selectedFolders.isEmpty) || busy).padding().background(.regularMaterial)
+    }
+
+    private func deletionPlan(_ roots:Set<UUID>) -> ShelfIndex.Branch? {
+        link.shelf.branch(roots,localBooks:Set(library.books.map(\.id)))
     }
 
     private func content(_ result: ShelfResults) -> some View {
@@ -382,15 +421,22 @@ struct PhoneShelf: View {
                         Spacer()
                         if link.transferring > 0 { Text("\(link.transferring) 项待同步") }
                     }.font(.caption).foregroundStyle(.secondary).padding(.vertical,12).id("top")
-                    if !result.recursive && !selecting {
+                    if selecting && !children.isEmpty && query.isEmpty {
+                        Picker("选择范围",selection:$booksOnly) {
+                            Text("分类和本层书籍").tag(false)
+                            Text("仅书籍（含子目录）").tag(true)
+                        }.pickerStyle(.segmented).padding(.bottom,8)
+                        .onChange(of:booksOnly) { _,_ in clearChecks() }
+                    }
+                    if !result.recursive {
                         ForEach(children) { node in folderRow(node,result:result) }
                     }
                     HStack {
-                        Text(query.isEmpty ? (subtree ? "含子目录" : "本层书籍") : "搜索结果 · 含子目录")
+                        Text(query.isEmpty ? (result.recursive ? "含子目录" : "本层书籍") : "搜索结果 · 含子目录")
                             .font(.headline)
                         Text("\(result.books.count)").foregroundStyle(.secondary).monospacedDigit()
                         Spacer()
-                        if !children.isEmpty && query.isEmpty {
+                        if !children.isEmpty && query.isEmpty && !selecting {
                             Button(subtree ? "仅看本层" : "含子目录") {
                                 selected.removeAll()
                                 subtree.toggle()
@@ -398,7 +444,7 @@ struct PhoneShelf: View {
                         }
                     }.padding(.vertical,14)
                     if result.books.isEmpty {
-                        if result.recursive || children.isEmpty || selecting {
+                        if result.recursive || children.isEmpty {
                             ContentUnavailableView(query.isEmpty ? "这里还没有书" : "没有匹配的书",
                                 systemImage:query.isEmpty ? "books.vertical" : "magnifyingglass",
                                 description:Text(!query.isEmpty ? "请尝试其他关键词。" : (children.isEmpty ? "点右上角加号导入文件夹或压缩包。" : "点「含子目录」管理下级文件夹的书。")))
@@ -440,32 +486,39 @@ struct PhoneShelf: View {
     private func folderRow(_ node:ShelfIndex.Folder,result:ShelfResults) -> some View {
         let count = result.counts[node.id] ?? 0
         return HStack {
-            Button { enter(node.id) } label: {
+            Button {
+                if selecting {
+                    if !selectedFolders.insert(node.id).inserted { selectedFolders.remove(node.id) }
+                } else { enter(node.id) }
+            } label: {
                 HStack(spacing:12) {
+                    if selecting { checkmark(selectedFolders.contains(node.id)) }
                     Image(systemName:"folder.fill").font(.title2).foregroundStyle(.orange)
                     Text(node.name).lineLimit(2)
                     Spacer()
                     Text("\(count) 本").font(.subheadline).foregroundStyle(.secondary)
-                    Image(systemName:"chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                    if !selecting { Image(systemName:"chevron.right").font(.caption2).foregroundStyle(.tertiary) }
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
-            Menu {
-                Button {
-                    enter(node.id)
-                    subtree = true
-                    selecting = true
-                    selected = ShelfResults(all:library.books,index:link.shelf,current:node.id,query:"",includeChildren:true,order:.added).ids
-                } label: { Label("选择目录中全部 \(count) 本",systemImage:"checkmark.circle") }.disabled(count == 0)
-                Button { sheet = .rename(node) } label: { Label("重命名",systemImage:"pencil") }
-                Button(role:.destructive) { removing = node } label: { Label("移除分类，保留书籍",systemImage:"folder.badge.minus") }
-            } label: { Image(systemName:"ellipsis").frame(width:36,height:44) }
-            .disabled(busy).accessibilityLabel(node.name+"的管理选项")
+            if !selecting {
+                Menu {
+                    Button { selecting = true; selectedFolders = [node.id] } label: {
+                        Label("选择整个分类",systemImage:"checkmark.circle")
+                    }
+                    Button { sheet = .rename(node) } label: { Label("重命名",systemImage:"pencil") }
+                    Button(role:.destructive) { removing = node } label: { Label("移除分类，保留书籍",systemImage:"folder.badge.minus") }
+                    Button(role:.destructive) {
+                        if let branch = deletionPlan([node.id]) { sheet = .delete(branch.onPhone,branch) }
+                    } label: { Label("删除整个分类",systemImage:"trash") }
+                } label: { Image(systemName:"ellipsis").frame(width:36,height:44) }
+                .disabled(busy).accessibilityLabel(node.name+"的管理选项")
+            }
         }.padding(.vertical,3)
     }
 
-    private func mark(_ book: BookSummary) -> some View {
-        let checked = selected.contains(book.id)
-        return Image(systemName:checked ? "checkmark.circle.fill" : "circle")
+    private func mark(_ book: BookSummary) -> some View { checkmark(selected.contains(book.id)) }
+    private func checkmark(_ checked:Bool) -> some View {
+        Image(systemName:checked ? "checkmark.circle.fill" : "circle")
             .font(.title2).foregroundStyle(checked ? Color.accentColor : Color.secondary)
             .background(Circle().fill(.background)).accessibilityLabel(checked ? "已选" : "未选")
     }
@@ -526,28 +579,35 @@ struct PhoneShelf: View {
     private func toggle(_ id:UUID) {
         if !selected.insert(id).inserted { selected.remove(id) }
     }
-    private func finishSelection() { selected.removeAll(); selecting = false }
+    private func clearChecks() { selected.removeAll(); selectedFolders.removeAll() }
+    private func finishSelection() { clearChecks(); booksOnly = false; selecting = false }
     private func enter(_ id:UUID?) {
         finishSelection()
         current = id
         subtree = false
         query = ""
     }
-    private func remove(_ ids:Set<UUID>,everywhere:Bool) {
-        guard !busy, !ids.isEmpty else { return }
-        if everywhere {
-            var copy = link.shelf
-            copy.eraseEverywhere(ids)
-            guard link.updateShelf(copy) else { return }
+    private func remove(_ ids:Set<UUID>,everywhere:Bool,branch:ShelfIndex.Branch?) {
+        guard !busy, !ids.isEmpty || branch != nil else { return }
+        var copy = link.shelf
+        if let branch {
+            guard deletionPlan(Set(branch.roots.keys)) == branch else {
+                error = "分类内容已发生变化，请重新选择。"
+                return
+            }
+            copy.removeBranch(branch,everywhere:everywhere)
         }
-        link.cancelSending(ids)
+        if everywhere { copy.eraseEverywhere(ids.subtracting(branch?.books ?? [])) }
+        guard link.updateShelf(copy,publish:everywhere) else { return }
+        link.cancelSending(ids.union(branch?.books ?? []))
         finishSelection()
         busy = true
         status = "正在删除 \(ids.count) 本…"
         Task { @MainActor in
             let failed = await ShelfCovers.shared.remove(ids)
             library.forget(ids.subtracting(failed))
-            status = "手机已删除 \(ids.count-failed.count) 本。" + (everywhere ? "手表将在连接后同步删除。" : "手表已有副本保留。")
+            let prefix = branch.map { "已删除 \($0.nodes.count) 个文件夹。" } ?? ""
+            status = prefix+"手机已删除 \(ids.count-failed.count) 本。" + (everywhere ? "手表将在连接后同步删除。" : "手表已有副本保留。")
             if !failed.isEmpty { error = "\(failed.count) 本清理失败，请检查存储空间后重试。" }
             busy = false
         }
@@ -587,26 +647,50 @@ struct PhoneShelf: View {
             status = "正在整理目录并导入书籍…"
             Task { @MainActor in
                 defer { busy = false }
-                let batch = await Task.detached(priority:.userInitiated) {
+                let journal: ImportJournal
+                do { journal = try ImportJournal(destination:destination) }
+                catch {
+                    self.error = error.localizedDescription
+                    status = "无法创建导入记录，请检查手机空间。"
+                    return
+                }
+                let token = UUID()
+                importID = token
+                let job = Task.detached(priority:.userInitiated) { () -> BookBatch in
                     var batch = BookBatch(encoding:selectedEncoding)
-                    batch.load(urls)
+                    batch.load(urls,journal:journal) { entries,books,bytes in
+                        let size = ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)
+                        Task { @MainActor in
+                            guard importID == token else { return }
+                            status = "已扫描 \(entries) 项 · 已导入 \(books) 本 · 已提取 \(size)"
+                        }
+                    }
                     return batch
-                }.value
+                }
+                importJob = job
+                let batch = await job.value
+                importID = nil
+                importJob = nil
+                status = "正在保存目录…"
                 var index = link.shelf
                 index.importTree(batch.directories,books:batch.imported,under:destination)
                 guard link.updateShelf(index) else {
-                    let ids = Set(batch.imported.map { $0.0.id })
-                    _ = await ShelfCovers.shared.remove(ids)
-                    status = "目录保存失败，本次导入已撤销。"
+                    status = "目录保存失败，已写入的 \(batch.imported.count) 本将在下次启动时尝试恢复。"
                     return
                 }
+                journal.finish()
                 let added = batch.imported.map { $0.0 }
                 library.insertSummaries(added)
                 enter(destination)
-                let note = "已导入 \(added.count) 本。"
-                if shouldSend && !added.isEmpty { await enqueue(added,prefix:note) }
-                else { status = note }
-                if !batch.failures.isEmpty { error = batch.failures.prefix(6).joined(separator:"\n") }
+                let note = (batch.stopped || job.isCancelled ? "已停止。" : "") + "已导入 \(added.count) 本。"
+                if shouldSend && !added.isEmpty && !batch.stopped && !job.isCancelled {
+                    if batch.needsManualTransfer {
+                        status = note + "本批较大，已保存在手机。请分批选择书籍发送到手表。"
+                    } else { await enqueue(added,prefix:note) }
+                } else { status = note }
+                if !batch.failures.isEmpty {
+                    error = "共 \(batch.failureCount) 条提示\n" + batch.failures.prefix(6).joined(separator:"\n")
+                }
             }
         }
     }
@@ -649,12 +733,23 @@ private struct ArrangeBooks: View {
 
 private struct DeleteBooksPanel: View {
     let count: Int
+    let branch: ShelfIndex.Branch?
     let confirm: (Bool) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             List {
+                if let branch {
+                    Section {
+                        Text(branch.roots.values.map(\.name).sorted().prefix(4).joined(separator:"、") + (branch.roots.count > 4 ? "…" : ""))
+                        Text("包含子目录，共 \(branch.nodes.count) 个文件夹，手机上有 \(count) 本书。")
+                        if branch.books.count > branch.onPhone.count {
+                            Text("双端删除还会清除该分类下另 \(branch.books.count - branch.onPhone.count) 条已同步的书籍记录及对应手表副本。")
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
                 Section {
                     Button(role:.destructive) { confirm(false) } label: {
                         Label("仅从手机删除",systemImage:"iphone")
@@ -669,15 +764,15 @@ private struct DeleteBooksPanel: View {
                 } footer: {
                     Text("同时删除两端的书籍及阅读记录。手表离线时，重新连接后同步删除。")
                 }
-                Text("两种操作都保留原始文件和目录。").font(.footnote).foregroundStyle(.secondary)
+                Text(branch == nil ? "保留原始文件和分类。" : "删除所选分类及所有子目录。保留「文件」中的原始文件。").font(.footnote).foregroundStyle(.secondary)
             }
-            .navigationTitle("删除选中的 \(count) 本书？")
+            .navigationTitle(branch == nil ? "删除选中的 \(count) 本书？" : "删除分类及其内容？")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button("取消") { dismiss() } }
             }
         }
-        .presentationDetents([.medium,.large])
+        .presentationDetents(branch == nil ? [.medium,.large] : [.large])
         .presentationDragIndicator(.visible)
     }
 }

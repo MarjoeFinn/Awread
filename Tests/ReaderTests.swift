@@ -971,3 +971,120 @@ extension ReaderTests {
         XCTAssertNil(ShelfCovers.artwork(Book(title:"TXT")))
     }
 }
+
+extension ReaderTests {
+    func testMixedBranchRemovalIncludesEmptyFoldersAndWatchOnlyCopies() throws {
+        var phone = ShelfIndex()
+        let first = try XCTUnwrap(phone.ensure(["甲"],under:nil))
+        let leaf = try XCTUnwrap(phone.ensure(["同名","下册"],under:first))
+        let empty = try XCTUnwrap(phone.ensure(["空分类"],under:nil))
+        let sibling = try XCTUnwrap(phone.ensure(["乙","同名","下册"],under:nil))
+        let local = UUID(), watchOnly = UUID(), single = UUID(), keep = UUID()
+        phone.place(local,in:leaf)
+        phone.place(watchOnly,in:first)
+        phone.place(keep,in:sibling)
+        var watch = phone
+        let before = phone
+        let plan = try XCTUnwrap(phone.branch([first,empty],localBooks:[local,single,keep]))
+        XCTAssertEqual(plan.nodes.count,4)
+        XCTAssertEqual(plan.onPhone,[local])
+        XCTAssertEqual(plan.books,[local,watchOnly])
+        XCTAssertNil(phone.branch([],localBooks:[]))
+        phone.removeBranch(plan,everywhere:true)
+        phone.eraseEverywhere([single])
+        XCTAssertTrue(watch.rename(first,to:"离线改名"))
+        let stale = watch
+        watch.merge(phone.forTransfer)
+        watch.merge(before)
+        phone.merge(stale)
+        for copy in [watch,phone] {
+            XCTAssertEqual(copy.deleted,[local,watchOnly,single])
+            XCTAssertEqual(copy.children(nil).map(\.name),["乙"])
+            XCTAssertTrue(plan.nodes.allSatisfy { copy.live($0) == nil })
+            XCTAssertEqual(copy.folder(of:keep),sibling)
+            XCTAssertNil(copy.branch([first],localBooks:[]))
+        }
+    }
+
+    func testLocalFolderRemovalStaysPrivateAfterRestartAndReimport() throws {
+        var phone = ShelfIndex()
+        let root = try XCTUnwrap(phone.ensure(["合集"],under:nil))
+        let child = try XCTUnwrap(phone.ensure(["分卷"],under:root))
+        let id = UUID()
+        phone.place(id,in:child)
+        var watch = phone
+        let plan = try XCTUnwrap(phone.branch([root],localBooks:[id]))
+        phone.removeBranch(plan,everywhere:false)
+        phone = try JSONDecoder().decode(ShelfIndex.self,from:JSONEncoder().encode(phone))
+        XCTAssertEqual(phone.forTransfer,watch)
+        watch.merge(phone.forTransfer)
+        watch.ensure(["后建"],under:child)
+        phone.merge(watch)
+        XCTAssertTrue(phone.children(nil).isEmpty)
+        XCTAssertTrue(phone.deleted.isEmpty)
+        XCTAssertEqual(watch.folder(of:id),child)
+        XCTAssertEqual(watch.lineage(child).map(\.name),["合集","分卷"])
+        let newID = Book(title:"重新导入").summary
+        phone.importTree([],books:[(newID,["合集","分卷"])],under:nil)
+        XCTAssertNotEqual(phone.folder(of:newID.id),child)
+        XCTAssertEqual(phone.lineage(phone.folder(of:newID.id)).map(\.name),["合集","分卷"])
+        XCTAssertEqual(phone.children(nil).count,1)
+    }
+
+    func testArchiveSpaceGuardAndBoundedErrors() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:root) }
+        let file = root.appendingPathComponent("测试.zip")
+        do {
+            let archive = try Archive(url:file,accessMode:.create)
+            try archive.addEntry(with:"a.txt",type:.file,uncompressedSize:Int64(2)) { _,_ in Data("ok".utf8) }
+        }
+        var batch = BookBatch(encoding:.automatic,freeBytes:{ 128 * 1024 * 1024 })
+        batch.load([file])
+        XCTAssertTrue(batch.stopped)
+        XCTAssertTrue(batch.failures.first?.contains("空间不足") == true)
+        XCTAssertTrue(batch.imported.isEmpty)
+        XCTAssertEqual(batch.expanded,0)
+        var bad = BookBatch(encoding:.automatic)
+        bad.load((0..<25).map { root.appendingPathComponent("\($0).txt") })
+        XCTAssertEqual(bad.failureCount,25)
+        XCTAssertEqual(bad.failures.count,6)
+        XCTAssertFalse(bad.stopped)
+    }
+}
+
+extension ReaderTests {
+    func testInterruptedImportJournalRestoresOnlyCommittedBooks() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var shelf = ShelfIndex()
+        let root = try XCTUnwrap(shelf.ensure(["当前分类"],under:nil))
+        let journal = try ImportJournal(destination:root,directory:temp)
+        let book = try BookImporter.fromTXT(Data("正文".utf8),title:"手记")
+        defer {
+            journal.finish()
+            try? BookFiles.delete(book.id)
+            try? FileManager.default.removeItem(at:temp)
+        }
+        try journal.append(book.summary,path:["作者","分册"])
+        _ = try BookFiles.save(book)
+        try journal.append(Book(title:"写入未完成").summary,path:["未完成目录"])
+        XCTAssertEqual(try ImportJournal.replay(journal.file,into:&shelf),1)
+        XCTAssertEqual(shelf.lineage(shelf.folder(of:book.id)).map(\.name),["当前分类","作者","分册"])
+        XCTAssertEqual(try ImportJournal.replay(journal.file,into:&shelf),0)
+        XCTAssertNil(shelf.match("未完成目录",under:root))
+    }
+}
+
+extension ReaderTests {
+    func testArchiveLengthUsesSixtyGiBBoundary() throws {
+        let limit = 60 * 1_073_741_824
+        XCTAssertNoThrow(try BookBatch.validateArchiveLength(limit))
+        XCTAssertNoThrow(try BookBatch.validateArchiveLength(60_000_000_000))
+        XCTAssertThrowsError(try BookBatch.validateArchiveLength(limit+1))
+        XCTAssertThrowsError(try BookBatch.validateArchiveLength(-1))
+        XCTAssertGreaterThan(BookBatch.expandedLimit,Int64(limit))
+        XCTAssertGreaterThan(BookBatch.entryLimit,65535)
+        XCTAssertEqual(BookFiles.maxInputBytes,80*1024*1024)
+    }
+}
