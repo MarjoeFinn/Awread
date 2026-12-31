@@ -185,12 +185,13 @@ private final class ShelfResultCache {
 }
 
 private enum ShelfSheet: Identifiable {
-    case create, rename(ShelfIndex.Folder), move(Set<UUID>)
+    case create, rename(ShelfIndex.Folder), move(Set<UUID>), delete(Set<UUID>)
     var id: String {
         switch self {
         case .create: return "create"
         case .rename(let item): return item.id.uuidString
         case .move: return "move"
+        case .delete: return "delete"
         }
     }
 }
@@ -207,7 +208,6 @@ struct PhoneShelf: View {
     @State private var subtree = false
     @State private var selecting = false
     @State private var selected = Set<UUID>()
-    @State private var deletion = Set<UUID>()
     @State private var sheet: ShelfSheet?
     @State private var removing: ShelfIndex.Folder?
     @State private var importing = false
@@ -224,41 +224,52 @@ struct PhoneShelf: View {
 
     var body: some View {
         NavigationStack {
-            let result = resultCache.resolve(all:library.books,index:link.shelf,current:folder,query:query,includeChildren:subtree,order:order)
-            VStack(spacing:0) {
-                pathBar
-                searchBar
-                if busy || status != nil { notice }
-                content(result)
+            shelfPage
+                .fileImporter(isPresented:$importing,allowedContentTypes:bookTypes,allowsMultipleSelection:true,onCompletion:importFiles)
+                .sheet(item:$sheet) { item in sheetBody(item) }
+                .alert("书架",isPresented:showingError) {
+                    Button("好") { error = nil }
+                } message: { Text(error ?? "") }
+        }
+    }
+
+    private var showingError: Binding<Bool> {
+        Binding(get:{ error != nil },set:{ if !$0 { error = nil } })
+    }
+
+    private var shelfPage: some View {
+        let result = resultCache.resolve(all:library.books,index:link.shelf,current:folder,query:query,includeChildren:subtree,order:order)
+        let title: String = selecting ? "已选 \(selected.count) 本" : link.shelf.name(folder)
+        return VStack(spacing:0) {
+            pathBar
+            searchBar
+            if busy || status != nil { notice }
+            content(result)
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { controls(result) }
+        .safeAreaInset(edge:.bottom) { if selecting { actionBar(result) } }
+        .onChange(of:query) { _,_ in selected.removeAll() }
+        .onChange(of:result.ids) { _,ids in selected.formIntersection(ids) }
+    }
+
+    @ViewBuilder private func sheetBody(_ item: ShelfSheet) -> some View {
+        switch item {
+        case .create:
+            FolderNameForm(link:link,parent:folder,editing:nil)
+        case .rename(let node):
+            FolderNameForm(link:link,parent:node.parent,editing:node)
+        case .move(let ids):
+            ArrangeBooks(link:link,ids:ids,cursor:folder) {
+                finishSelection()
+                status = "已移动 \(ids.count) 本"
             }
-            .navigationTitle(selecting ? "已选 \(selected.count) 本" : link.shelf.name(folder))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { controls(result) }
-            .safeAreaInset(edge:.bottom) { if selecting { actionBar(result) } }
-            .onChange(of:query) { _,_ in selected.removeAll() }
-            .onChange(of:result.ids) { _,ids in selected.formIntersection(ids) }
-            .fileImporter(isPresented:$importing,allowedContentTypes:bookTypes,allowsMultipleSelection:true,onCompletion:importFiles)
-            .sheet(item:$sheet) { item in
-                switch item {
-                case .create: FolderNameForm(link:link,parent:folder,editing:nil)
-                case .rename(let node): FolderNameForm(link:link,parent:node.parent,editing:node)
-                case .move(let ids):
-                    ArrangeBooks(link:link,ids:ids,cursor:folder) {
-                        finishSelection()
-                        status = "已移动 \(ids.count) 本"
-                    }
-                }
+        case .delete(let ids):
+            DeleteBooksPanel(count:ids.count) { both in
+                sheet = nil
+                remove(ids,everywhere:both)
             }
-            .confirmationDialog("删除选中的 \(deletion.count) 本书？",isPresented:Binding(get:{ !deletion.isEmpty },set:{ if !$0 { deletion.removeAll() } }),titleVisibility:.visible,presenting:deletion) { ids in
-                Button("仅从手机删除",role:.destructive) { remove(ids,everywhere:false) }
-                Button("从手机和手表删除",role:.destructive) { remove(ids,everywhere:true) }
-                Button("取消",role:.cancel) {}
-            } message: {
-                Text("仅删手机会保留手表已有副本。双端删除会在手表连接后生效。原始文件和文件夹都将保留。")
-            }
-            .alert("书架",isPresented:Binding(get:{error != nil},set:{ if !$0 { error = nil } })) {
-                Button("好") { error = nil }
-            } message: { Text(error ?? "") }
         }
     }
 
@@ -356,7 +367,7 @@ struct PhoneShelf: View {
             Spacer()
             Button { sheet = .move(ids) } label: { Label("移动",systemImage:"folder") }
             Spacer()
-            Button(role:.destructive) { deletion = ids } label: { Label("删除",systemImage:"trash") }
+            Button(role:.destructive) { sheet = .delete(ids) } label: { Label("删除",systemImage:"trash") }
         }.disabled(ids.isEmpty || busy).padding().background(.regularMaterial)
     }
 
@@ -463,7 +474,7 @@ struct PhoneShelf: View {
         Button { transmit([book]) } label: { Label("发送到手表",systemImage:"applewatch") }
         Button { sheet = .move([book.id]) } label: { Label("移动",systemImage:"folder") }
         Button { enter(link.shelf.folder(of:book.id)) } label: { Label("打开所在目录",systemImage:"folder.fill") }
-        Button(role:.destructive) { deletion = [book.id] } label: { Label("删除",systemImage:"trash") }
+        Button(role:.destructive) { sheet = .delete([book.id]) } label: { Label("删除",systemImage:"trash") }
     }
     private func info(_ book:BookSummary,path:String?) -> some View {
         VStack(alignment:.leading,spacing:4) {
@@ -633,5 +644,40 @@ private struct ArrangeBooks: View {
             .toolbar { ToolbarItem(placement:.cancellationAction) { Button("取消") { dismiss() } } }
             .sheet(isPresented:$creating) { FolderNameForm(link:link,parent:cursor,editing:nil) }
         }
+    }
+}
+
+private struct DeleteBooksPanel: View {
+    let count: Int
+    let confirm: (Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button(role:.destructive) { confirm(false) } label: {
+                        Label("仅从手机删除",systemImage:"iphone")
+                    }
+                } footer: {
+                    Text("保留手表中已有的副本，取消这些书尚未完成的发送。")
+                }
+                Section {
+                    Button(role:.destructive) { confirm(true) } label: {
+                        Label("从手机和手表删除",systemImage:"trash")
+                    }
+                } footer: {
+                    Text("同时删除两端的书籍及阅读记录。手表离线时，重新连接后同步删除。")
+                }
+                Text("两种操作都保留原始文件和目录。").font(.footnote).foregroundStyle(.secondary)
+            }
+            .navigationTitle("删除选中的 \(count) 本书？")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) { Button("取消") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium,.large])
+        .presentationDragIndicator(.visible)
     }
 }
