@@ -33,11 +33,12 @@ final class LibraryStore: ObservableObject {
         books.removeAll { ids.contains($0.id) }
     }
 
-    func remove(_ book: BookSummary) {
+    @discardableResult func remove(_ book: BookSummary) -> Bool {
         do {
             try BookFiles.delete(book.id)
-            reload()
-        } catch { self.error = error.localizedDescription }
+            forget([book.id])
+            return true
+        } catch { self.error = error.localizedDescription; return false }
     }
 }
 
@@ -70,8 +71,64 @@ struct ShelfIndex: Codable, Equatable {
     var forTransfer: Self {
         var copy = self
         copy.localFolders = nil
+        copy.watchCreated = nil
+        copy.installedOnWatch = nil
         return copy
     }
+    // Only explicit watch creations may be browsed without an installed book.
+    // These local flags never participate in merging the paired index.
+    private var watchCreated: Set<UUID>?
+    private(set) var installedOnWatch: Set<UUID>?
+    mutating func retainOnWatch(_ id: UUID?) {
+        guard let id = live(id) else { return }
+        if watchCreated == nil { watchCreated = [] }
+        watchCreated?.insert(id)
+    }
+
+    // Build from installed IDs, not from every folder in a potentially huge archive.
+    // Each shared ancestor is visited at most once. Local phone hiding is not a
+    // paired deletion: a watch-only copy still needs its original path.
+    func watchSlice(_ ids:Set<UUID>, keeping foldersToKeep:Set<UUID> = [],
+                    includeDeletes:Bool = false, announce:Bool = false) -> Self {
+        var result = Self()
+        func addPath(_ key:UUID?) {
+            var cursor = key
+            while let id = cursor, result.folders[id] == nil, let node = folders[id], !node.removed {
+                result.folders[id] = node
+                cursor = node.parent
+            }
+        }
+        for id in ids where !deleted.contains(id) {
+            if let placement = locations[id] {
+                result.locations[id] = placement
+                addPath(placement.folder)
+            }
+        }
+        for id in foldersToKeep { addPath(id) }
+        if includeDeletes {
+            result.deletedIDs = deletedIDs
+            for (id,node) in folders where node.removed { result.folders[id] = node }
+        }
+        if announce { result.installedOnWatch = ids.subtracting(deleted) }
+        return result
+    }
+
+    func localWatchShelf(_ ids:Set<UUID>, publishing:Bool = false) -> Self {
+        watchSlice(ids,keeping:watchCreated ?? [],includeDeletes:publishing,announce:publishing)
+    }
+
+    func watchCounts() -> [UUID:Int] {
+        var counts = [UUID:Int]()
+        var direct = [UUID:Int]()
+        for location in locations.values {
+            if let id = location.folder { direct[id,default:0] += 1 }
+        }
+        for (id,count) in direct {
+            for parent in lineage(id) { counts[parent.id,default:0] += count }
+        }
+        return counts
+    }
+
     struct Branch: Equatable {
         let roots: [UUID:Folder]
         let nodes: Set<UUID>
@@ -261,6 +318,32 @@ struct ShelfIndex: Codable, Equatable {
     }
 }
 
+struct WatchHistory {
+    static let limit = 12
+    private(set) var ids: [UUID] = []
+    init(_ stored: String, legacy: String = "") {
+        for token in (stored.isEmpty ? legacy : stored).split(separator:",") {
+            guard let id = UUID(uuidString:String(token)), !ids.contains(id) else { continue }
+            ids.append(id)
+            if ids.count == Self.limit { break }
+        }
+    }
+    var encoded: String { ids.map(\.uuidString).joined(separator:",") }
+    mutating func record(_ id:UUID) {
+        remove(id)
+        ids.insert(id,at:0)
+        if ids.count > Self.limit { ids.removeLast() }
+    }
+    mutating func remove(_ id:UUID) { ids.removeAll { $0 == id } }
+    mutating func keep(_ local:Set<UUID>) { ids.removeAll { !local.contains($0) } }
+    func resolve(_ books:[BookSummary]) -> [BookSummary] {
+        let wanted = Set(ids)
+        var matches = [UUID:BookSummary]()
+        for book in books where wanted.contains(book.id) { matches[book.id] = book }
+        return ids.compactMap { matches[$0] }
+    }
+}
+
 import SwiftUI
 
 #if os(watchOS)
@@ -268,7 +351,9 @@ import SwiftUI
 struct ShelfBrowser: View {
     @ObservedObject var library: LibraryStore
     @ObservedObject var link: WatchLink
-    @Binding var current: UUID?
+    let current: UUID?
+    let showAll: Bool
+    @State private var query = ""
     var open: ((BookSummary) -> Void)?
     @State private var editor: Edit?
     @State private var removing: ShelfIndex.Folder?
@@ -283,49 +368,77 @@ struct ShelfBrowser: View {
         }
     }
     private var folder: UUID? { link.shelf.live(current) }
-    private var books: [BookSummary] { library.books.filter { link.shelf.folder(of:$0.id) == folder } }
+
+    private func matchingBooks(_ index:ShelfIndex) -> [BookSummary] {
+        let words = query.split(whereSeparator:{ $0.isWhitespace }).map(String.init)
+        return library.books.filter { book in
+            if !showAll { return index.folder(of:book.id) == folder }
+            if words.isEmpty { return true }
+            let path = index.lineage(index.folder(of:book.id)).map(\.name).joined(separator:" ")
+            return words.allSatisfy { word in
+                [book.title,book.author,path].contains { $0.localizedStandardContains(word) }
+            }
+        }
+    }
+
+    private func folderRow(_ child:ShelfIndex.Folder, count:Int) -> some View {
+        NavigationLink(value:WatchRoute.folders(child.id)) {
+            HStack {
+                Image(systemName:"folder.fill").foregroundStyle(.orange)
+                Text(child.name).lineLimit(2)
+                Spacer()
+                Text("\(count)").font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+        .swipeActions(allowsFullSwipe:false) {
+            Button(role:.destructive) { removing = child } label: { Label("移除分类",systemImage:"trash") }
+            Button { editor = .rename(child) } label: { Label("改名",systemImage:"pencil") }.tint(.blue)
+        }
+    }
+
+    private func bookList(_ books:[BookSummary]) -> some View {
+        ForEach(books) { book in
+            bookRow(book)
+                .swipeActions(allowsFullSwipe:false) {
+                    Button(role:.destructive) {
+                        if library.remove(book) { link.removedFromWatch(book.id) }
+                    } label: { Label("本机删除",systemImage:"trash") }
+                    Button { editor = .move(book) } label: { Label("移动",systemImage:"folder") }.tint(.orange)
+                }
+        }
+    }
 
     var body: some View {
-        Section {
-            if let id = folder {
-                Button { current = link.shelf.parent(id) } label: {
-                    Label("上一级 · "+link.shelf.name(link.shelf.parent(id)),systemImage:"chevron.backward")
-                        .lineLimit(1)
+        let ids = Set(library.books.map(\.id))
+        let index = link.shelf.localWatchShelf(ids)
+        let books = matchingBooks(index)
+        let children = showAll ? [] : index.children(folder)
+        let counts = showAll ? [:] : index.watchCounts()
+        return List {
+            if showAll {
+                TextField("搜索书名、作者或分类",text:$query)
+            }
+            if !books.isEmpty {
+                Section("书籍 · \(books.count)") { bookList(books) }
+            }
+            if !children.isEmpty {
+                Section("分类") {
+                    ForEach(children) { child in folderRow(child,count:counts[child.id] ?? 0) }
                 }
             }
-            Button { editor = .create } label: { Label("新建文件夹",systemImage:"folder.badge.plus") }
-            ForEach(link.shelf.children(folder)) { child in
-                Button { current = child.id } label: {
-                    HStack {
-                        Image(systemName:"folder.fill").foregroundStyle(.orange)
-                        Text(child.name).lineLimit(2)
-                        Spacer()
-                        Image(systemName:"chevron.forward").font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-                .swipeActions(allowsFullSwipe:false) {
-                    Button(role:.destructive) { removing = child } label: { Label("移除分类",systemImage:"trash") }
-                    Button { editor = .rename(child) } label: { Label("改名",systemImage:"pencil") }.tint(.blue)
-                }
+            if books.isEmpty && children.isEmpty {
+                Text(query.isEmpty ? "这里还没有书籍" : "没有匹配的书").font(.footnote).foregroundStyle(.secondary)
             }
-        } header: { Text(folder == nil ? "书架" : link.shelf.name(folder)) }
-        Section {
-            ForEach(books) { book in
-                bookRow(book)
-                    .swipeActions(allowsFullSwipe:false) {
-                        Button(role:.destructive) { library.remove(book) } label: { Label("本机删除",systemImage:"trash") }
-                        Button { editor = .move(book) } label: { Label("移动",systemImage:"folder") }.tint(.orange)
-                    }
+            if !showAll {
+                Button { editor = .create } label: { Label("新建文件夹",systemImage:"folder.badge.plus") }
             }
-            if books.isEmpty && link.shelf.children(folder).isEmpty {
-                Text("这里还没有书籍").font(.footnote).foregroundStyle(.secondary)
-            }
-        } header: { Text("本层书籍 · \(books.count)") } footer: { Text("左滑书籍可移动，左滑文件夹可改名或移除。").font(.caption2) }
+        }
+        .navigationTitle(showAll ? "全部书籍" : (folder == nil ? "分类" : link.shelf.name(folder)))
         .sheet(item:$editor) { task in
             switch task {
             case .create: FolderNameForm(link:link,parent:folder,editing:nil)
             case .rename(let node): FolderNameForm(link:link,parent:node.parent,editing:node)
-            case .move(let book): MoveBookForm(link:link,book:book,cursor:folder)
+            case .move(let book): MoveBookForm(link:link,book:book,visible:index,cursor:index.folder(of:book.id))
             }
         }
         .confirmationDialog("移除分类？书籍和子文件夹将移到上一级。",isPresented:Binding(get:{removing != nil},set:{if !$0 {removing=nil}}),titleVisibility:.visible,presenting:removing) { node in
@@ -341,7 +454,9 @@ struct ShelfBrowser: View {
         Button { open?(book) } label: {
             VStack(alignment:.leading,spacing:2) {
                 Text(book.title).lineLimit(2)
-                Text(book.format.rawValue.uppercased()).font(.caption2).foregroundStyle(.secondary)
+                let id = link.shelf.folder(of:book.id)
+                Text(book.format.rawValue.uppercased() + (showAll && id != nil ? " · "+link.shelf.name(id) : ""))
+                    .font(.caption2).lineLimit(1).foregroundStyle(.secondary)
             }
         }
     }
@@ -368,7 +483,14 @@ struct FolderNameForm: View {
                 Button("保存") {
                     var copy = link.shelf
                     if let node = editing { guard copy.rename(node.id,to:title) else { return } }
-                    else { copy.ensure([title],under:parent) }
+                    else {
+                        let created = copy.ensure([title],under:parent)
+                        #if os(watchOS)
+                        copy.retainOnWatch(created)
+                        #else
+                        _ = created
+                        #endif
+                    }
                     link.updateShelf(copy)
                     dismiss()
                 }.disabled(title.isEmpty || duplicate)
@@ -384,6 +506,7 @@ struct FolderNameForm: View {
 private struct MoveBookForm: View {
     @ObservedObject var link: WatchLink
     let book: BookSummary
+    let visible: ShelfIndex
     @State var cursor: UUID?
     @Environment(\.dismiss) private var dismiss
     var body: some View {
@@ -399,7 +522,7 @@ private struct MoveBookForm: View {
                 if let id = cursor {
                     Button { cursor = link.shelf.parent(id) } label: { Label("上一级",systemImage:"chevron.backward") }
                 }
-                ForEach(link.shelf.children(cursor)) { node in
+                ForEach(visible.children(cursor)) { node in
                     Button { cursor = node.id } label: { Label(node.name,systemImage:"folder") }
                 }
                 Button("取消",role:.cancel) { dismiss() }

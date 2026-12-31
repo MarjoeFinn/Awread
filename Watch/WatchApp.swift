@@ -13,19 +13,26 @@ struct WristReaderWatchApp: App {
     }
 }
 
+enum WatchRoute: Hashable {
+    case folders(UUID?), all, recent, settings
+}
+
 struct WatchHome: View {
     @ObservedObject var library: LibraryStore
     @ObservedObject var link: WatchLink
     @AppStorage("reader.lastBook") private var lastBook = ""
+    @AppStorage("reader.history") private var savedHistory = ""
     @State private var error: String?
-
     @State private var selected: BookSummary?
-    @State private var current: UUID?
+    @State private var path: [WatchRoute] = []
+
+    private var history: WatchHistory { WatchHistory(savedHistory,legacy:lastBook) }
+    private var recent: [BookSummary] { history.resolve(library.books) }
 
     var body: some View {
         Group {
             if let selected {
-                BookReaderLoader(summary:selected,link:link,exit:{ self.selected = nil })
+                BookReaderLoader(summary:selected,link:link,loaded:remember,exit:{ self.selected = nil })
                     .id(selected.id)
             } else {
                 shelf
@@ -34,7 +41,11 @@ struct WatchHome: View {
         .onChange(of:link.shelf.deleted,initial:true) { _,deleted in
             if !deleted.isEmpty { library.forget(deleted) }
             if let item = selected, deleted.contains(item.id) { selected = nil }
-            if let id = UUID(uuidString:lastBook), deleted.contains(id) { lastBook = "" }
+        }
+        .onChange(of:library.books,initial:true) { _,books in
+            var list = history
+            list.keep(Set(books.map(\.id)))
+            save(list)
         }
         .task(id:link.receivedRevision) {
             guard link.receivedRevision > 0 else { return }
@@ -44,40 +55,108 @@ struct WatchHome: View {
         }
     }
 
-    private func open(_ book: BookSummary) {
-        lastBook = book.id.uuidString
-        selected = book
+    private func save(_ list:WatchHistory) {
+        if savedHistory != list.encoded { savedHistory = list.encoded }
+        let latest = list.ids.first?.uuidString ?? ""
+        if lastBook != latest { lastBook = latest }
+    }
+
+    private func remember(_ id:UUID) {
+        guard selected?.id == id, !link.shelf.deleted.contains(id) else { return }
+        var list = history
+        list.record(id)
+        save(list)
+    }
+
+    private func open(_ book:BookSummary) { selected = book }
+
+    private func recentRow(_ book:BookSummary) -> some View {
+        Button { open(book) } label: {
+            HStack(spacing:7) {
+                Image(systemName:book.id.uuidString == lastBook ? "bookmark.fill" : "book.closed.fill")
+                    .foregroundStyle(.orange)
+                VStack(alignment:.leading,spacing:2) {
+                    Text(book.title).font(.headline).lineLimit(2)
+                    let folder = link.shelf.folder(of:book.id)
+                    Text(book.format.rawValue.uppercased() + (folder == nil ? "" : " · "+link.shelf.name(folder)))
+                        .font(.caption2).lineLimit(1).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .swipeActions(allowsFullSwipe:false) {
+            Button {
+                var list = history
+                list.remove(book.id)
+                save(list)
+            } label: { Label("移出最近",systemImage:"clock.badge.xmark") }.tint(.gray)
+        }
+    }
+
+    @ViewBuilder private var homeRows: some View {
+        let items = recent
+        if !items.isEmpty {
+            Section("最近阅读") {
+                ForEach(items.prefix(3)) { book in recentRow(book) }
+                if items.count > 3 {
+                    NavigationLink(value:WatchRoute.recent) {
+                        Label("全部最近阅读",systemImage:"clock")
+                    }
+                }
+            }
+        }
+        Section {
+            NavigationLink(value:WatchRoute.all) {
+                HStack {
+                    Label("全部书籍",systemImage:"books.vertical.fill")
+                    Spacer()
+                    Text("\(library.books.count)").monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+            NavigationLink(value:WatchRoute.folders(nil)) {
+                Label("按分类浏览",systemImage:"folder.fill")
+            }
+        } footer: {
+            if library.books.isEmpty { Text("在手机书架选择书籍发送，收到后即可阅读。") }
+        }
+        NavigationLink(value:WatchRoute.settings) {
+            Label("全局设置",systemImage:"slider.horizontal.3")
+        }
+    }
+
+    @ViewBuilder private func destination(_ route: WatchRoute) -> some View {
+        switch route {
+        case .settings:
+            List { WatchControls(link:link,showPDF:true,global:true) }.navigationTitle("全局设置")
+        case .recent:
+            List {
+                ForEach(recent) { book in recentRow(book) }
+                if recent.isEmpty { Text("暂无阅读记录") }
+            }.navigationTitle("最近阅读")
+        case .folders(let id):
+            ShelfBrowser(library:library,link:link,current:id,showAll:false,open:open)
+        case .all:
+            ShelfBrowser(library:library,link:link,current:nil,showAll:true,open:open)
+        }
     }
 
     private var shelf: some View {
-        NavigationStack {
-            List {
-                if let previous = library.books.first(where: { $0.id.uuidString == lastBook }) {
-                    Section("继续阅读") {
-                        Button { open(previous) } label: { Label(previous.title,systemImage:"bookmark.fill").lineLimit(2) }
-                    }
-                }
-                NavigationLink {
-                    List {
-                        WatchControls(link:link,showPDF:true,global:true)
-                    }.navigationTitle("全局设置")
-                } label: {
-                    Label("全局设置",systemImage:"slider.horizontal.3")
-                }
-                ShelfBrowser(library:library,link:link,current:$current,open:open)
-            }.navigationTitle("腕阅")
-            .onChange(of:link.error) { _,value in if let value { error = value; link.error = nil } }
-            .onChange(of:library.error) { _,value in if let value { error = value; library.error = nil } }
-            .alert("提示",isPresented:Binding(get:{error != nil},set:{if !$0 {error=nil}})) {
-                Button("好") {error=nil}
-            } message:{Text(error ?? "")}
+        NavigationStack(path:$path) {
+            List { homeRows }
+                .navigationTitle("腕阅")
+                .navigationDestination(for:WatchRoute.self) { route in destination(route) }
         }
+        .onChange(of:link.error) { _,value in if let value { error = value; link.error = nil } }
+        .onChange(of:library.error) { _,value in if let value { error = value; library.error = nil } }
+        .alert("提示",isPresented:Binding(get:{error != nil},set:{if !$0 { error=nil }})) {
+            Button("好") { error=nil }
+        } message: { Text(error ?? "") }
     }
 }
 
 struct BookReaderLoader: View {
     let summary: BookSummary
     @ObservedObject var link:WatchLink
+    let loaded: (UUID) -> Void
     let exit: () -> Void
     @State private var book:Book?
     @State private var error:String?
@@ -95,7 +174,9 @@ struct BookReaderLoader: View {
             guard book == nil else { return }
             do {
                 let loaded = try await Task.detached(priority:.userInitiated) { try BookFiles.read(BookFiles.url(summary.id)) }.value
+                guard !Task.isCancelled else { return }
                 book=loaded
+                self.loaded(summary.id)
             } catch { self.error=error.localizedDescription }
         }
     }

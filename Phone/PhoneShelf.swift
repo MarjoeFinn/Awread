@@ -674,7 +674,8 @@ struct PhoneShelf: View {
                 status = "正在保存目录…"
                 var index = link.shelf
                 index.importTree(batch.directories,books:batch.imported,under:destination)
-                guard link.updateShelf(index) else {
+                // Import is phone-local. Book transfers carry their own path.
+                guard link.updateShelf(index,publish:false) else {
                     status = "目录保存失败，已写入的 \(batch.imported.count) 本将在下次启动时尝试恢复。"
                     return
                 }
