@@ -31,7 +31,17 @@ struct WatchHome: View {
                 shelf
             }
         }
-        .onChange(of:link.receivedRevision) { _,_ in library.reload() }
+        .onChange(of:link.shelf.deleted,initial:true) { _,deleted in
+            if !deleted.isEmpty { library.forget(deleted) }
+            if let item = selected, deleted.contains(item.id) { selected = nil }
+            if let id = UUID(uuidString:lastBook), deleted.contains(id) { lastBook = "" }
+        }
+        .task(id:link.receivedRevision) {
+            guard link.receivedRevision > 0 else { return }
+            do { try await Task.sleep(nanoseconds:200_000_000) } catch { return }
+            library.reload()
+            library.forget(link.shelf.deleted)
+        }
     }
 
     private func open(_ book: BookSummary) {
@@ -54,7 +64,7 @@ struct WatchHome: View {
                 } label: {
                     Label("全局设置",systemImage:"slider.horizontal.3")
                 }
-                ShelfBrowser(library:library,link:link,current:$current,open:open,send:nil)
+                ShelfBrowser(library:library,link:link,current:$current,open:open)
             }.navigationTitle("腕阅")
             .onChange(of:link.error) { _,value in if let value { error = value; link.error = nil } }
             .onChange(of:library.error) { _,value in if let value { error = value; library.error = nil } }

@@ -13,58 +13,14 @@ struct WristReaderPhoneApp: App {
 struct PhoneHome: View {
     @ObservedObject var library: LibraryStore
     @ObservedObject var link: WatchLink
-    @State private var importing = false
-    @State private var busy = false
-    @State private var folderPicker = false
-    @State private var current: UUID?
-    @State private var encoding = TXTEncoding.automatic
-    @State private var status: String?
     @State private var error: String?
     private var config: Binding<ReaderSettings> {
         Binding(get:{ link.settings },set:{ link.updateSettings($0) })
     }
 
-    private var bookTypes: [UTType] {
-        if folderPicker { return [.folder] }
-        return [.plainText,.pdf,.archive,.zip] + ["epub","txt","rar","7z","tar","gz","tgz","bz2","xz"].compactMap { UTType(filenameExtension:$0) }
-    }
-
     var body: some View {
         TabView {
-            NavigationStack {
-                List {
-                    Section {
-                        HStack {
-                            Image(systemName: "applewatch")
-                            Text(link.state)
-                            Spacer()
-                            if link.transferring > 0 { Text("\(link.transferring) 项待同步").foregroundStyle(.secondary) }
-                        }
-                        Picker("TXT 导入编码", selection: $encoding) {
-                            ForEach(TXTEncoding.allCases) { Text($0.rawValue).tag($0) }
-                        }
-                        Button {
-                            folderPicker = false
-                            importing = true
-                        } label: {
-                            Label(busy ? "正在处理文件" : "导入书籍或压缩包", systemImage: "folder.badge.plus")
-                        }.disabled(busy)
-                        Button {
-                            folderPicker = true
-                            importing = true
-                        } label: { Label("导入整个文件夹",systemImage:"folder.badge.plus") }.disabled(busy)
-                        Text("导入位置 · "+link.shelf.name(current)).font(.footnote)
-                        if busy { ProgressView() }
-                        if let status { Text(status).font(.footnote).foregroundStyle(.secondary) }
-                    } header: { Text("文件传输") } footer: {
-                        Text("支持 TXT、EPUB、PDF 及 ZIP、RAR、7z、TAR 多级目录。导入后自动发送到手表。")
-                    }
-
-                    ShelfBrowser(library:library,link:link,current:$current,open:nil,send:sync)
-                }
-                .navigationTitle("腕阅 · 管理")
-                .fileImporter(isPresented: $importing, allowedContentTypes: bookTypes, allowsMultipleSelection: true, onCompletion: importFiles)
-            }
+            PhoneShelf(library:library,link:link)
             .tabItem { Label("书架", systemImage: "books.vertical") }
 
             NavigationStack {
@@ -163,47 +119,6 @@ struct PhoneHome: View {
         }
     }
 
-    private func sync(_ book: BookSummary) {
-        do { try link.send(book); status = "已加入同步队列：\(book.title)" }
-        catch { self.error = error.localizedDescription }
-    }
-    private func importFiles(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let e): error = e.localizedDescription
-        case .success(let urls):
-            let selected = encoding, destination = current
-            busy = true
-            status = "正在整理目录并导入书籍…"
-            Task { @MainActor in
-                defer { busy = false }
-                let batch = await Task.detached(priority:.userInitiated) {
-                    var batch = BookBatch(encoding:selected)
-                    batch.load(urls)
-                    return batch
-                }.value
-                var index = link.shelf
-                var mapped = [[String]:UUID]()
-                for path in batch.directories.sorted(by:{ $0.count < $1.count }) {
-                    mapped[path] = index.ensure(path,under:destination)
-                }
-                for (book,path) in batch.imported {
-                    if !path.isEmpty && mapped[path] == nil { mapped[path] = index.ensure(path,under:destination) }
-                    if let target = mapped[path] ?? destination { index.place(book.id,in:target) }
-                }
-                link.updateShelf(index)
-                library.reload()
-                var queued = 0
-                for (book,_) in batch.imported {
-                    do { try link.send(book); queued += 1 } catch { continue }
-                }
-                status = "已导入 \(batch.imported.count) 本，\(queued) 本已加入手表传输队列。"
-                if queued < batch.imported.count { status = (status ?? "")+"其余可在书架重新发送。" }
-                if !batch.failures.isEmpty {
-                    error = batch.failures.prefix(6).joined(separator:"\n")
-                }
-            }
-        }
-    }
 }
 
 private struct CrownEntry: View {

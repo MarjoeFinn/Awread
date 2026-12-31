@@ -51,7 +51,7 @@ enum TXTEncoding: String, CaseIterable, Identifiable {
 }
 
 enum BookImporter {
-    static func load(_ url: URL, txtEncoding: TXTEncoding = .automatic) throws -> Book {
+    static func load(_ url: URL, txtEncoding: TXTEncoding = .automatic, cover: ((Data) -> Void)? = nil) throws -> Book {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         let fileSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -59,7 +59,7 @@ enum BookImporter {
         let name = url.deletingPathExtension().lastPathComponent
         switch url.pathExtension.lowercased() {
         case "txt": return try fromTXT(Data(contentsOf: url), title: name, encoding: txtEncoding)
-        case "epub": return try fromEPUB(url, fallbackTitle: name)
+        case "epub": return try fromEPUB(url, fallbackTitle: name, cover:cover)
         case "pdf":
             let data = try Data(contentsOf: url)
             guard let provider = CGDataProvider(data: data as CFData),
@@ -92,7 +92,7 @@ enum BookImporter {
         return try Book(title: title, chapters: chapters).validated()
     }
 
-    static func fromEPUB(_ url: URL, fallbackTitle: String) throws -> Book {
+    static func fromEPUB(_ url: URL, fallbackTitle: String, cover: ((Data) -> Void)? = nil) throws -> Book {
         let archive = try Archive(url: url, accessMode: .read)
         var total = 0
         func read(_ path: String, max: Int = 12*1024*1024) throws -> Data {
@@ -140,6 +140,11 @@ enum BookImporter {
                 }
             }
             if !blocks.isEmpty { chapters.append(.init(title: chapter.heading.trimmingCharacters(in: .whitespacesAndNewlines), blocks: blocks)) }
+        }
+        if let cover, let id = package.coverID, let entry = package.items[id],
+           let path = safePath(root:root,href:entry.href),
+           let data = assets[path] ?? (try? read(path)) {
+            cover(data)
         }
         let title = package.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !chapters.isEmpty else { throw ReaderError.empty }
@@ -192,10 +197,17 @@ private final class PackageParser: NSObject, XMLParserDelegate {
     var title = "", author = ""
     var items: [String:(href: String, media: String)] = [:]
     var spine: [String] = []
+    var coverID: String?
     private var capture: String?; private var buffer = ""
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String:String]) {
         switch name.lowercased() {
-        case "item": if let id = a["id"], let href = a["href"] { items[id] = (href, a["media-type"] ?? "") }
+        case "meta":
+            if a["name"]?.lowercased() == "cover", coverID == nil { coverID = a["content"] }
+        case "item":
+            if let id = a["id"], let href = a["href"] {
+                items[id] = (href, a["media-type"] ?? "")
+                if a["properties"]?.split(whereSeparator:{ $0.isWhitespace }).contains("cover-image") == true { coverID = id }
+            }
         case "itemref": if let id = a["idref"], a["linear"] != "no" { spine.append(id) }
         case "title", "creator": if capture == nil { capture = name.lowercased(); buffer = "" }
         default: break
@@ -323,7 +335,8 @@ struct BookBatch {
 
     private mutating func save(_ url: URL, path: [String], title: String?) throws {
         let summary = try autoreleasepool { () throws -> BookSummary in
-            var book = try BookImporter.load(url,txtEncoding:encoding)
+            var artwork: Data?
+            var book = try BookImporter.load(url,txtEncoding:encoding) { artwork = $0 }
             if let title, book.format != .epub || book.title == url.deletingPathExtension().lastPathComponent {
                 book.title = title
                 if book.format == .txt && book.chapters.count == 1 && book.chapters[0].title == url.deletingPathExtension().lastPathComponent {
@@ -331,6 +344,7 @@ struct BookBatch {
                 }
             }
             _ = try BookFiles.save(book)
+            if let artwork { ShelfCovers.store(artwork,for:book.id) }
             return book.summary
         }
         imported.append((summary,path))
@@ -338,6 +352,7 @@ struct BookBatch {
 
     private mutating func expand(_ url: URL, path: [String], depth: Int) throws {
         guard depth <= 3, path.count <= 64 else { throw BatchError.budget }
+        directories.insert(path)
         if url.pathExtension.lowercased() == "zip" {
             try expandZip(url,path:path,depth:depth)
             return

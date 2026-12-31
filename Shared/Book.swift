@@ -102,10 +102,25 @@ enum BookFiles {
     }
     static func url(_ id: UUID) throws -> URL { try folder().appendingPathComponent(id.uuidString + ".json") }
     static func metaURL(_ id:UUID) throws -> URL { try folder().appendingPathComponent(id.uuidString + ".meta") }
+    static func coverURL(_ id:UUID) throws -> URL { try folder().appendingPathComponent(id.uuidString + ".cover") }
     static func delete(_ id:UUID) throws {
+        try delete(id,in:folder())
+    }
+    private static func delete(_ id:UUID, in dir:URL) throws {
         let fm = FileManager.default
-        if fm.fileExists(atPath:try url(id).path) { try fm.removeItem(at:url(id)) }
-        if fm.fileExists(atPath:try metaURL(id).path) { try fm.removeItem(at:metaURL(id)) }
+        for ext in ["json","meta","cover"] {
+            let path = dir.appendingPathComponent(id.uuidString+"."+ext)
+            if fm.fileExists(atPath:path.path) { try fm.removeItem(at:path) }
+        }
+        Positions.remove(id)
+    }
+    static func deleteBatch(_ ids: Set<UUID>) -> Set<UUID> {
+        guard let dir = try? folder() else { return ids }
+        var failed = Set<UUID>()
+        for id in ids {
+            do { try delete(id,in:dir) } catch { failed.insert(id) }
+        }
+        return failed
     }
     static func save(_ book: Book) throws -> URL {
         _ = try book.validated()
@@ -129,6 +144,7 @@ enum BookFiles {
 
 enum Positions {
     private static func key(_ id: UUID) -> String { "reading.position." + id.uuidString }
+    static func remove(_ id: UUID) { UserDefaults.standard.removeObject(forKey:key(id)) }
     static func load(_ book: Book) -> ReadingPosition {
         guard let data = UserDefaults.standard.data(forKey: key(book.id)),
               var p = try? JSONDecoder().decode(ReadingPosition.self, from: data) else { return ReadingPosition() }

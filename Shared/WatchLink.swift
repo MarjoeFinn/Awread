@@ -35,23 +35,61 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
             UserDefaults.standard.removeObject(forKey:key)
         }
         #endif
+        // Retry interrupted cleanup after an offline restart.
+        if !shelf.deleted.isEmpty {
+            let ids = shelf.deleted
+            DispatchQueue.global(qos:.utility).async {
+                guard let dir = try? BookFiles.folder(), let files = try? FileManager.default.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil) else { return }
+                let present = Set(files.compactMap { UUID(uuidString:$0.deletingPathExtension().lastPathComponent) })
+                let pending = present.intersection(ids)
+                if !pending.isEmpty { self.purge(pending) }
+            }
+        }
         session?.delegate = self
         session?.activate()
         if session == nil { state = "设备不支持 WatchConnectivity" }
     }
 
-    func updateShelf(_ value: ShelfIndex, publish: Bool = true) {
-        guard shelf != value else { return }
+    @discardableResult
+    func updateShelf(_ value: ShelfIndex, publish: Bool = true) -> Bool {
+        guard shelf != value else { return true }
         do {
             try value.persist()
+            let removed = value.deleted.subtracting(shelf.deleted)
             shelf = value
+            #if os(watchOS)
+            if !removed.isEmpty { purge(removed) }
+            #else
+            if !publish && !removed.isEmpty { purge(removed) }
+            #endif
             if publish { sendShelf() }
-        } catch { self.error = error.localizedDescription }
+            return true
+        } catch { self.error = error.localizedDescription; return false }
     }
+
+    private func purge(_ ids: Set<UUID>) {
+        DispatchQueue.global(qos:.utility).async {
+            let failed = BookFiles.deleteBatch(ids)
+            DispatchQueue.main.async {
+                if !failed.isEmpty { self.error = "有 \(failed.count) 本待清理，将在下次启动时重试。" }
+                self.receivedRevision += 1
+            }
+        }
+    }
+    #if os(iOS)
+    func cancelSending(_ ids: Set<UUID>) {
+        guard let session, session.activationState == .activated else { return }
+        for transfer in session.outstandingFileTransfers {
+            if let key = transfer.file.metadata?["bookID"] as? String,
+               let id = UUID(uuidString:key), ids.contains(id) { transfer.cancel() }
+        }
+        updateState(session)
+    }
+    #endif
 
     // Use immutable snapshots, independently of books and the 40 KB wallpaper.
     func sendShelf() {
-        guard !shelf.folders.isEmpty || !shelf.locations.isEmpty,
+        guard !shelf.folders.isEmpty || !shelf.locations.isEmpty || !shelf.deleted.isEmpty,
               let session, session.activationState == .activated else { return }
         #if os(iOS)
         guard session.isPaired && session.isWatchAppInstalled else { return }
@@ -65,7 +103,8 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
         } catch { self.error = error.localizedDescription }
     }
 
-    func send(_ book: BookSummary) throws {
+    func send(_ book: BookSummary, refresh: Bool = true) throws {
+        guard !shelf.deleted.contains(book.id) else { throw ReaderError.badBook }
         guard let session, session.activationState == .activated else { throw ReaderError.notActivated }
         #if os(iOS)
         guard session.isPaired, session.isWatchAppInstalled else { throw ReaderError.unpaired }
@@ -73,7 +112,11 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
         let source = try BookFiles.url(book.id)
         // The file remains durable in Application Support throughout the queued transfer.
         session.transferFile(source, metadata: ["version": 1, "bookID": book.id.uuidString])
-        updateState(session)
+        if refresh { updateState(session) }
+    }
+
+    func refreshTransfers() {
+        if let session { updateState(session) }
     }
 
     func updateSettings(_ value: ReaderSettings) {
@@ -179,8 +222,17 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
                 }
                 return
             }
-            try BookFiles.receive(file.fileURL)
-            DispatchQueue.main.async { self.receivedRevision += 1 }
+            let book = try BookFiles.read(file.fileURL)
+            let id = book.id
+            if let key = file.metadata?["bookID"] as? String, UUID(uuidString:key) != id { throw ReaderError.badBook }
+            _ = try BookFiles.save(book)
+            DispatchQueue.main.async {
+                #if os(watchOS)
+                // A file queued before a deletion can arrive after the index.
+                if self.shelf.deleted.contains(id) { self.purge([id]); return }
+                #endif
+                self.receivedRevision += 1
+            }
         } catch {
             DispatchQueue.main.async { self.error = error.localizedDescription }
         }

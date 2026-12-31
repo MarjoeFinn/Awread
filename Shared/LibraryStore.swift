@@ -24,6 +24,15 @@ final class LibraryStore: ObservableObject {
         return url
     }
 
+    func insertSummaries(_ added:[BookSummary]) {
+        guard !added.isEmpty else { return }
+        books.insert(contentsOf:added.sorted { $0.importedAt > $1.importedAt },at:0)
+    }
+
+    func forget(_ ids: Set<UUID>) {
+        books.removeAll { ids.contains($0.id) }
+    }
+
     func remove(_ book: BookSummary) {
         do {
             try BookFiles.delete(book.id)
@@ -46,6 +55,15 @@ struct ShelfIndex: Codable, Equatable {
     }
     private(set) var folders = [UUID:Folder]()
     private(set) var locations = [UUID:Placement]()
+
+    // Optional for B11/B12 indexes. A new import always has a fresh UUID.
+    private var deletedIDs: Set<UUID>?
+    var deleted: Set<UUID> { deletedIDs ?? [] }
+    mutating func eraseEverywhere(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        deletedIDs = deleted.union(ids)
+        for id in ids { locations.removeValue(forKey:id) }
+    }
 
     func live(_ key: UUID?) -> UUID? {
         guard let id = key, let node = folders[id], !node.removed else { return nil }
@@ -83,6 +101,47 @@ struct ShelfIndex: Codable, Equatable {
         }
         return current
     }
+    func lineage(_ key: UUID?) -> [Folder] {
+        var path: [Folder] = []
+        var seen = Set<UUID>()
+        var cursor = live(key)
+        while let id = cursor, seen.insert(id).inserted, let node = folders[id] {
+            path.append(node)
+            cursor = live(node.parent)
+        }
+        return path.reversed()
+    }
+
+    // Resolve every parent once, including implicit ZIP directories and empty folders.
+    // Identical leaf names on different branches must never share a placement.
+    mutating func importTree(_ directories: Set<[String]>, books: [(BookSummary,[String])], under root: UUID?) {
+        struct Key: Hashable { let parent: UUID?; let name: String }
+        var lookup = [Key:UUID]()
+        for node in folders.values where !node.removed {
+            lookup[Key(parent:parent(node.id),name:node.name)] = node.id
+        }
+        let start = live(root)
+        var resolved = [[String]:UUID]()
+        let stamp = Date().timeIntervalSince1970
+        for path in directories.union(books.map { $0.1 }) where !path.isEmpty {
+            var cursor = start
+            for part in path {
+                let name = Self.cleaned(part)
+                guard !name.isEmpty else { continue }
+                let key = Key(parent:cursor,name:name)
+                if let id = lookup[key] { cursor = id; continue }
+                let id = UUID()
+                folders[id] = Folder(id:id,parent:cursor,name:name,stamp:stamp)
+                lookup[key] = id
+                cursor = id
+            }
+            resolved[path] = cursor
+        }
+        for (book,path) in books {
+            if let target = resolved[path] ?? start { place(book.id,in:target,at:stamp) }
+        }
+    }
+
     mutating func rename(_ id: UUID, to input: String) -> Bool {
         let title = Self.cleaned(input)
         guard var node = folders[id], !node.removed, !title.isEmpty else { return false }
@@ -93,6 +152,7 @@ struct ShelfIndex: Codable, Equatable {
         return true
     }
     mutating func place(_ book: UUID, in folder: UUID?, at stamp: Double = Date().timeIntervalSince1970) {
+        guard !deleted.contains(book) else { return }
         locations[book] = Placement(folder:live(folder),stamp:stamp)
     }
     mutating func dissolve(_ id: UUID) {
@@ -115,7 +175,8 @@ struct ShelfIndex: Codable, Equatable {
         for (id,entry) in other.folders where entry.stamp > (folders[id]?.stamp ?? -1) {
             folders[id] = entry
         }
-        for (id,entry) in other.locations where entry.stamp > (locations[id]?.stamp ?? -1) {
+        eraseEverywhere(other.deleted.subtracting(deleted))
+        for (id,entry) in other.locations where !deleted.contains(id) && entry.stamp > (locations[id]?.stamp ?? -1) {
             locations[id] = entry
         }
     }
@@ -133,13 +194,13 @@ struct ShelfIndex: Codable, Equatable {
 
 import SwiftUI
 
-/// Shared navigation and editing, including on watches without the phone nearby.
+#if os(watchOS)
+/// Offline book navigation on the watch.
 struct ShelfBrowser: View {
     @ObservedObject var library: LibraryStore
     @ObservedObject var link: WatchLink
     @Binding var current: UUID?
     var open: ((BookSummary) -> Void)?
-    var send: ((BookSummary) -> Void)?
     @State private var editor: Edit?
     @State private var removing: ShelfIndex.Folder?
     private enum Edit: Identifiable {
@@ -208,28 +269,18 @@ struct ShelfBrowser: View {
     }
 
     @ViewBuilder private func bookRow(_ book: BookSummary) -> some View {
-        #if os(watchOS)
         Button { open?(book) } label: {
             VStack(alignment:.leading,spacing:2) {
                 Text(book.title).lineLimit(2)
                 Text(book.format.rawValue.uppercased()).font(.caption2).foregroundStyle(.secondary)
             }
         }
-        #else
-        VStack(alignment:.leading,spacing:7) {
-            Text(book.title).font(.headline)
-            Text([book.author,book.format.rawValue.uppercased(),book.format == .pdf ? "\(book.pdfPageCount) 页" : "\(book.chapterCount) 章/段"].filter { !$0.isEmpty }.joined(separator:" · "))
-                .font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Button { send?(book) } label: { Label("发送到手表",systemImage:"applewatch.radiowaves.left.and.right") }
-                Button { editor = .move(book) } label: { Label("移动",systemImage:"folder") }
-            }.buttonStyle(.bordered).controlSize(.small)
-        }
-        #endif
     }
 }
 
-private struct FolderNameForm: View {
+#endif
+
+struct FolderNameForm: View {
     @ObservedObject var link: WatchLink
     let parent: UUID?
     let editing: ShelfIndex.Folder?
@@ -260,6 +311,7 @@ private struct FolderNameForm: View {
     }
 }
 
+#if os(watchOS)
 private struct MoveBookForm: View {
     @ObservedObject var link: WatchLink
     let book: BookSummary
@@ -286,3 +338,5 @@ private struct MoveBookForm: View {
         }
     }
 }
+
+#endif

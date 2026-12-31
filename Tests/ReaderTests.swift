@@ -822,3 +822,152 @@ extension ReaderTests {
         XCTAssertEqual(session.scrollY,y,accuracy:0.01)
     }
 }
+
+extension ReaderTests {
+    func testArchivePathsSurviveImportIndexAndWatchMerge() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let library = root.appendingPathComponent("合集/作者/系列")
+        var batch = BookBatch(encoding:.automatic)
+        defer {
+            _ = BookFiles.deleteBatch(Set(batch.imported.map { $0.0.id }))
+            try? fm.removeItem(at:root)
+        }
+        try fm.createDirectory(at:library.appendingPathComponent("空目录"),withIntermediateDirectories:true)
+        let text = Data("正文".utf8)
+        try text.write(to:library.appendingPathComponent("原文.txt"))
+        func writeZip(_ url: URL, _ content: [(String,Data)]) throws {
+            let archive = try Archive(url:url,accessMode:.create)
+            for (path,data) in content {
+                try archive.addEntry(with:path,type:.file,uncompressedSize:Int64(data.count),compressionMethod:.deflate) { pos,size in
+                    data.subdata(in:Int(pos)..<Int(pos)+size)
+                }
+            }
+        }
+        let inner = root.appendingPathComponent("内.zip")
+        try writeZip(inner,[("甲/第1卷/同名.txt",text),("乙/第1卷/同名.txt",text)])
+        try writeZip(library.appendingPathComponent("外.zip"),[("上册/内.zip",try Data(contentsOf:inner)),("下册\\丛书\\地质.txt",text)])
+        batch.load([root.appendingPathComponent("合集")])
+        XCTAssertTrue(batch.failures.isEmpty,batch.failures.joined())
+        XCTAssertEqual(batch.imported.count,4)
+        var phone = ShelfIndex()
+        let target = try XCTUnwrap(phone.ensure(["已选"],under:nil))
+        phone.importTree(batch.directories,books:batch.imported,under:target)
+        var watch = ShelfIndex()
+        watch.merge(try JSONDecoder().decode(ShelfIndex.self,from:JSONEncoder().encode(phone)))
+        let paths = Set(batch.imported.map { watch.lineage(watch.folder(of:$0.0.id)).map(\.name).joined(separator:"/") })
+        let base = "已选/合集/作者/系列"
+        XCTAssertEqual(paths,[base,base+"/外/上册/内/甲/第1卷",base+"/外/上册/内/乙/第1卷",base+"/外/下册/丛书"])
+        XCTAssertTrue(watch.folders.values.contains { $0.name == "空目录" })
+        XCTAssertEqual(watch.folders.values.filter { $0.name == "第1卷" }.count,2)
+    }
+
+    func testBatchScopeSearchAndLargeShelf() throws {
+        let all = (0..<1200).map { Book(title:"卷\($0)",author:$0 % 2 == 0 ? "林" : "陈").summary }
+        var index = ShelfIndex()
+        let top = try XCTUnwrap(index.ensure(["合集"],under:nil))
+        let branch = try XCTUnwrap(index.ensure(["上部"],under:top))
+        for (n,item) in all.enumerated() { index.place(item.id,in:n < 600 ? branch : (n < 800 ? top : nil)) }
+        let direct = ShelfResults(all:all,index:index,current:top,query:"",includeChildren:false,order:.added)
+        XCTAssertEqual(direct.ids.count,200)
+        XCTAssertEqual(direct.counts[branch],600)
+        let recursive = ShelfResults(all:all,index:index,current:top,query:"",includeChildren:true,order:.title)
+        XCTAssertEqual(recursive.ids.count,800)
+        XCTAssertEqual(recursive.books[2].title,"卷2")
+        let filtered = ShelfResults(all:all,index:index,current:top,query:"林 上部 TXT",includeChildren:false,order:.author)
+        XCTAssertEqual(filtered.ids.count,300)
+        let moved = try XCTUnwrap(index.ensure(["新分类"],under:nil))
+        for id in filtered.ids { index.place(id,in:moved) }
+        XCTAssertEqual(index.folder(of:all[0].id),moved)
+        XCTAssertEqual(index.folder(of:all[1].id),branch)
+        XCTAssertNil(index.folder(of:all[999].id))
+    }
+
+    func testDeleteBothSurvivesLateSnapshotsAndLegacyDecoding() throws {
+        let a = UUID(), b = UUID(), reimport = UUID()
+        var phone = ShelfIndex()
+        let folder = try XCTUnwrap(phone.ensure(["文学"],under:nil))
+        phone.place(a,in:folder)
+        phone.place(b,in:folder)
+        let legacy = try JSONEncoder().encode(phone)
+        XCTAssertFalse(String(decoding:legacy,as:UTF8.self).contains("deletedIDs"))
+        var watch = try JSONDecoder().decode(ShelfIndex.self,from:legacy)
+        let old = watch
+        phone.eraseEverywhere([a])
+        watch.merge(try JSONDecoder().decode(ShelfIndex.self,from:JSONEncoder().encode(phone)))
+        watch.merge(old)
+        watch.place(a,in:folder,at:Date().timeIntervalSince1970+300)
+        watch.place(reimport,in:folder)
+        XCTAssertEqual(watch.deleted,[a])
+        XCTAssertNil(watch.locations[a])
+        XCTAssertEqual(watch.folder(of:b),folder)
+        XCTAssertEqual(watch.folder(of:reimport),folder)
+        phone.merge(watch)
+        XCTAssertEqual(phone.deleted,[a])
+        XCTAssertNil(phone.locations[a])
+        XCTAssertEqual(phone.folder(of:reimport),folder)
+    }
+
+    func testPhoneOnlyBatchDeletesOnlySelectedFiles() throws {
+        let a = try BookImporter.fromTXT(Data("甲".utf8),title:"同名")
+        let b = try BookImporter.fromTXT(Data("乙".utf8),title:"同名")
+        let c = try BookImporter.fromTXT(Data("丙".utf8),title:"保留")
+        defer { _ = BookFiles.deleteBatch([a.id,b.id,c.id]) }
+        var watch = ShelfIndex()
+        let parent = watch.ensure(["原分类"],under:nil)
+        for book in [a,b,c] {
+            _ = try BookFiles.save(book)
+            try Data([1]).write(to:BookFiles.coverURL(book.id))
+            watch.place(book.id,in:parent)
+        }
+        let before = watch
+        XCTAssertTrue(BookFiles.deleteBatch([a.id,b.id]).isEmpty)
+        XCTAssertTrue(BookFiles.deleteBatch([a.id,b.id]).isEmpty)
+        for id in [a.id,b.id] {
+            for url in try [BookFiles.url(id),BookFiles.metaURL(id),BookFiles.coverURL(id)] {
+                XCTAssertFalse(FileManager.default.fileExists(atPath:url.path))
+            }
+        }
+        XCTAssertEqual(try BookFiles.read(BookFiles.url(c.id)).title,"保留")
+        XCTAssertTrue(FileManager.default.fileExists(atPath:try BookFiles.coverURL(c.id).path))
+        XCTAssertEqual(before,watch)
+        XCTAssertTrue(watch.deleted.isEmpty)
+    }
+
+    func testPhoneCoversFromEPUBMetadataAndPDFFirstPage() throws {
+        let png = try XCTUnwrap(UIGraphicsImageRenderer(size:CGSize(width:100,height:150)).image { ctx in
+            ctx.cgContext.setFillColor(UIColor.blue.cgColor)
+            ctx.cgContext.fill(CGRect(x:0,y:0,width:100,height:150))
+        }.pngData())
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:root) }
+        for version in [2,3] {
+            let path = root.appendingPathComponent("test\(version).epub")
+            let meta = version == 2 ? "<meta name=\"cover\" content=\"art\"/>" : ""
+            let properties = version == 3 ? " properties=\"cover-image\"" : ""
+            let opf = "<package><metadata>\(meta)</metadata><manifest><item id=\"art\" href=\"pic.png\" media-type=\"image/png\"\(properties)/><item id=\"a\" href=\"a.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"a\"/></spine></package>"
+            do {
+                let archive = try Archive(url:path,accessMode:.create)
+                let files = ["META-INF/container.xml":Data("<container><rootfiles><rootfile full-path=\"OPS/book.opf\"/></rootfiles></container>".utf8),
+                             "OPS/book.opf":Data(opf.utf8),"OPS/pic.png":png,"OPS/a.xhtml":Data("<html><body><p>正文</p></body></html>".utf8)]
+                for (name,data) in files {
+                    try archive.addEntry(with:name,type:.file,uncompressedSize:Int64(data.count)) { pos,size in
+                        data.subdata(in:Int(pos)..<Int(pos)+size)
+                    }
+                }
+            }
+            var batch = BookBatch(encoding:.automatic)
+            batch.load([path])
+            let id = try XCTUnwrap(batch.imported.first?.0.id)
+            defer { try? BookFiles.delete(id) }
+            let bytes = try Data(contentsOf:BookFiles.coverURL(id))
+            XCTAssertNotNil(ShelfCovers.thumbnail(bytes))
+            XCTAssertTrue(try BookFiles.read(BookFiles.url(id)).assets.isEmpty)
+        }
+        let pdf = UIGraphicsPDFRenderer(bounds:CGRect(x:0,y:0,width:80,height:120)).pdfData { ctx in ctx.beginPage() }
+        let image = try XCTUnwrap(ShelfCovers.artwork(Book(title:"PDF",format:.pdf,pdf:pdf,pdfPageCount:1)))
+        XCTAssertEqual(image.height,360)
+        XCTAssertNil(ShelfCovers.artwork(Book(title:"TXT")))
+    }
+}
