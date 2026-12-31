@@ -1088,3 +1088,75 @@ extension ReaderTests {
         XCTAssertEqual(BookFiles.maxInputBytes,80*1024*1024)
     }
 }
+
+extension ReaderTests {
+    func testWatchSliceKeepsOnlyInstalledBranchesFromHugePhoneIndex() throws {
+        var phone = ShelfIndex()
+        let a = Book(title:"同名").summary, b = Book(title:"同名").summary
+        let leaves = Set((0..<5000).map { ["全集","系列\($0)","空目录"] })
+        phone.importTree(leaves,books:[(a,["全集","系列1","上册"]),(b,["全集","系列2","上册"])],under:nil)
+        XCTAssertTrue(phone.watchSlice([]).folders.isEmpty)
+        let slice = phone.watchSlice([a.id])
+        XCTAssertEqual(slice.folders.count,3)
+        XCTAssertEqual(slice.locations.count,1)
+        XCTAssertNil(slice.folder(of:b.id))
+        XCTAssertLessThan(try JSONEncoder().encode(slice).count,2048)
+        // A B14 snapshot may arrive first. Visibility always follows on-device files.
+        var watch = phone.forTransfer
+        XCTAssertTrue(watch.localWatchShelf([]).children(nil).isEmpty)
+        let visible = watch.localWatchShelf([a.id])
+        XCTAssertEqual(visible.lineage(visible.folder(of:a.id)).map(\.name),["全集","系列1","上册"])
+        let root = try XCTUnwrap(visible.children(nil).first)
+        XCTAssertEqual(visible.watchCounts()[root.id],1)
+        XCTAssertEqual(watch.localWatchShelf([a.id,b.id]).watchCounts()[root.id],2)
+        let manual = try XCTUnwrap(watch.ensure(["待读"],under:nil))
+        watch.retainOnWatch(manual)
+        let restart = try JSONDecoder().decode(ShelfIndex.self,from:JSONEncoder().encode(watch))
+        XCTAssertEqual(restart.localWatchShelf([]).children(nil).map(\.name),["待读"])
+        let sent = restart.localWatchShelf([a.id],publishing:true)
+        XCTAssertEqual(sent.installedOnWatch,[a.id])
+        XCTAssertEqual(sent.folders.count,4)
+        XCTAssertGreaterThan(phone.folders.count,10000)
+    }
+
+    func testWatchSliceMoveDeletionAndStaleFiles() throws {
+        var phone = ShelfIndex()
+        let a = UUID(), b = UUID()
+        let folder = try XCTUnwrap(phone.ensure(["小说","长篇"],under:nil))
+        phone.place(a,in:folder,at:100)
+        phone.place(b,in:folder,at:100)
+        let filePath = phone.watchSlice([a])
+        var watch = ShelfIndex()
+        watch.merge(filePath)
+        let second = phone.ensure(["读完"],under:nil)
+        phone.place(a,in:second,at:200)
+        watch.merge(phone.watchSlice([a],includeDeletes:true))
+        watch.merge(filePath)
+        XCTAssertEqual(watch.folder(of:a),second)
+        XCTAssertEqual(watch.localWatchShelf([a]).children(nil).map(\.name),["读完"])
+        XCTAssertNil(watch.locations[b])
+        phone.eraseEverywhere([a])
+        watch.merge(phone.watchSlice([],includeDeletes:true))
+        watch.merge(filePath)
+        XCTAssertTrue(watch.deleted.contains(a))
+        XCTAssertNil(watch.locations[a])
+        XCTAssertTrue(watch.localWatchShelf([a]).folders.isEmpty)
+    }
+
+    func testWatchHistoryMigrationDeduplicationAndLocalRemoval() throws {
+        let books = (0..<16).map { Book(title:"卷\($0)").summary }
+        var list = WatchHistory("",legacy:books[0].id.uuidString)
+        XCTAssertEqual(list.resolve(books),[books[0]])
+        for book in books { list.record(book.id) }
+        XCTAssertEqual(list.ids.count,12)
+        list.record(books[6].id)
+        let restart = WatchHistory(list.encoded)
+        XCTAssertEqual(restart.resolve(books).prefix(2).map(\.id),[books[6].id,books[15].id])
+        XCTAssertEqual(Set(restart.ids).count,12)
+        list.remove(books[6].id)
+        XCTAssertEqual(list.resolve(books).first,books[15])
+        list.keep([books[10].id,books[12].id])
+        XCTAssertEqual(list.resolve(books),[books[12],books[10]])
+        XCTAssertTrue(WatchHistory("invalid").ids.isEmpty)
+    }
+}

@@ -20,10 +20,49 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
 
     private let session: WCSession? = WCSession.isSupported() ? .default : nil
 
+    private var watchIDs = Set<UUID>()
+    #if os(iOS)
+    private var watchFolders = Set<UUID>()
+    private func saveInventory() {
+        let defaults = UserDefaults.standard
+        defaults.set(watchIDs.map(\.uuidString),forKey:"shelf.watchIDs")
+        defaults.set(watchFolders.map(\.uuidString),forKey:"shelf.watchFolders")
+    }
+    private func acceptInventory(_ received: ShelfIndex) {
+        guard let ids = received.installedOnWatch else { return }
+        watchIDs = ids
+        if let session, session.activationState == .activated {
+            for transfer in session.outstandingFileTransfers {
+                if let raw = transfer.file.metadata?["bookID"] as? String, let id = UUID(uuidString:raw) {
+                    watchIDs.insert(id)
+                }
+            }
+        }
+        watchFolders = Set(received.folders.values.filter { !$0.removed }.map(\.id))
+        saveInventory()
+        // Backfill paths for B14 books and propagate any offline edits.
+        sendShelf()
+    }
+    #else
+    func removedFromWatch(_ id: UUID) {
+        watchIDs.remove(id)
+        sendShelf()
+    }
+    #endif
+
     override init() {
         super.init()
         wallpaperImage = settings.wallpaper.flatMap { PageRaster.image($0.jpeg) }
         #if os(watchOS)
+        if let dir = try? BookFiles.folder(), let urls = try? FileManager.default.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil) {
+            for url in urls where url.pathExtension == "meta" {
+                let base = url.deletingPathExtension()
+                if let id = UUID(uuidString:base.lastPathComponent), !shelf.deleted.contains(id),
+                   FileManager.default.fileExists(atPath:base.appendingPathExtension("json").path) {
+                    watchIDs.insert(id)
+                }
+            }
+        }
         let key = "reader.crownDistanceOverride"
         let legacy = UserDefaults.standard.double(forKey:key)
         if CrownTravel.accepts(legacy) {
@@ -37,6 +76,8 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
         #endif
         #if os(iOS)
         do {
+            watchIDs = Set((UserDefaults.standard.stringArray(forKey:"shelf.watchIDs") ?? []).compactMap { UUID(uuidString:$0) })
+            watchFolders = Set((UserDefaults.standard.stringArray(forKey:"shelf.watchFolders") ?? []).compactMap { UUID(uuidString:$0) })
             var recovered = shelf
             try ImportJournal.recover(into:&recovered)
             shelf = recovered
@@ -64,6 +105,7 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
             try value.persist()
             let removed = value.deleted.subtracting(shelf.deleted)
             shelf = value
+            watchIDs.subtract(removed)
             #if os(watchOS)
             if !removed.isEmpty { purge(removed) }
             #else
@@ -96,16 +138,20 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
 
     // Use immutable snapshots, independently of books and the 40 KB wallpaper.
     func sendShelf() {
-        guard !shelf.folders.isEmpty || !shelf.locations.isEmpty || !shelf.deleted.isEmpty,
-              let session, session.activationState == .activated else { return }
+        guard let session, session.activationState == .activated else { return }
         #if os(iOS)
         guard session.isPaired && session.isWatchAppInstalled else { return }
+        let outbound = shelf.watchSlice(watchIDs,keeping:watchFolders,includeDeletes:true)
+        guard !outbound.folders.isEmpty || !outbound.locations.isEmpty || !outbound.deleted.isEmpty else { return }
+        #else
+        // An empty inventory is meaningful when the last book is deleted locally.
+        let outbound = shelf.localWatchShelf(watchIDs,publishing:true)
         #endif
         do {
             let dir = URL.applicationSupportDirectory.appendingPathComponent("ShelfOutbox",isDirectory:true)
             try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
             let url = dir.appendingPathComponent(UUID().uuidString+".json")
-            try JSONEncoder().encode(shelf.forTransfer).write(to:url,options:.atomic)
+            try JSONEncoder().encode(outbound).write(to:url,options:.atomic)
             session.transferFile(url,metadata:["shelfIndex":1])
         } catch { self.error = error.localizedDescription }
     }
@@ -118,12 +164,23 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
         #endif
         let source = try BookFiles.url(book.id)
         // The file remains durable in Application Support throughout the queued transfer.
-        session.transferFile(source, metadata: ["version": 1, "bookID": book.id.uuidString])
-        if refresh { updateState(session) }
+        var metadata: [String:Any] = ["version":1,"bookID":book.id.uuidString]
+        #if os(iOS)
+        let path = try JSONEncoder().encode(shelf.watchSlice([book.id]))
+        if path.count <= 24*1024 { metadata["bookShelf"] = path }
+        watchIDs.insert(book.id)
+        #endif
+        session.transferFile(source,metadata:metadata)
+        if refresh { refreshTransfers() }
     }
 
     func refreshTransfers() {
         if let session { updateState(session) }
+        #if os(iOS)
+        saveInventory()
+        // Also handles old companions and unusually long paths, once per batch.
+        sendShelf()
+        #endif
     }
 
     func updateSettings(_ value: ReaderSettings) {
@@ -226,17 +283,27 @@ final class WatchLink: NSObject, ObservableObject, WCSessionDelegate {
                     var merged = self.shelf
                     merged.merge(incoming)
                     self.updateShelf(merged,publish:false)
+                    #if os(iOS)
+                    self.acceptInventory(incoming)
+                    #endif
                 }
                 return
             }
             let book = try BookFiles.read(file.fileURL)
             let id = book.id
             if let key = file.metadata?["bookID"] as? String, UUID(uuidString:key) != id { throw ReaderError.badBook }
+            let path = (file.metadata?["bookShelf"] as? Data).flatMap { try? JSONDecoder().decode(ShelfIndex.self,from:$0) }
             _ = try BookFiles.save(book)
             DispatchQueue.main.async {
                 #if os(watchOS)
                 // A file queued before a deletion can arrive after the index.
                 if self.shelf.deleted.contains(id) { self.purge([id]); return }
+                self.watchIDs.insert(id)
+                if let path {
+                    var merged = self.shelf
+                    merged.merge(path.watchSlice([id]))
+                    self.updateShelf(merged,publish:false)
+                }
                 #endif
                 self.receivedRevision += 1
             }
