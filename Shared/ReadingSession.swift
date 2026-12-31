@@ -7,6 +7,7 @@ final class ReadingSession: ObservableObject {
     @Published private(set) var page: ReaderPage?
     @Published private(set) var scrollY: CGFloat = 0
     private var pendingScroll: CGFloat = 0
+    private var crownOwnsScroll = false
     private var viewport: CGFloat = 0
     private var continuous = false
     private var position: ReadingPosition
@@ -31,6 +32,7 @@ final class ReadingSession: ObservableObject {
     func layout(size: CGSize, style: ReaderSettings, scale: CGFloat, original: Bool, rounded: Bool = false, continuous: Bool = false) {
         guard size.width > 32, size.height > 40 else { return }
         self.continuous = continuous
+        crownOwnsScroll = false
         viewport = size.height
         pendingScroll = 0
         scrollY = 0
@@ -60,10 +62,27 @@ final class ReadingSession: ObservableObject {
         return output
     }
 
-    func scroll(by dy: CGFloat) {
-        guard continuous, !stopped, dy.isFinite, page != nil else { return }
+    func scroll(by dy: CGFloat, fromCrown: Bool = false) {
+        guard continuous, !stopped, dy.isFinite, dy != 0, page != nil else { return }
+        // A cold tile may still be rendering. Never make a new gesture pay
+        // off a previous gesture's unrendered distance before it can move.
+        if fromCrown != crownOwnsScroll || (fromCrown && dy.sign != pendingScroll.sign) {
+            pendingScroll = 0
+        }
+        crownOwnsScroll = fromCrown
         pendingScroll = min(viewport*4,max(-viewport*4,pendingScroll+dy))
         pump()
+    }
+
+    func scrollByCrown(screens: CGFloat) {
+        guard demand == nil, turns.isEmpty else { return }
+        scroll(by:screens * viewport,fromCrown:true)
+    }
+
+    func endCrownScroll() {
+        guard crownOwnsScroll else { return }
+        pendingScroll = 0
+        crownOwnsScroll = false
     }
 
     private func consumeScroll() {
@@ -75,13 +94,27 @@ final class ReadingSession: ObservableObject {
                 // preceding short chapters visible instead of snapping to the last.
                 var tail = current
                 var available = h - scrollY
-                let required = min(h-scrollY,pendingScroll) + viewport - 12
+                let required = min(h-scrollY,pendingScroll) + viewport - (crownOwnsScroll ? 0 : 12)
                 while available < required {
                     guard let key = tail.next else {
                         pendingScroll = min(pendingScroll,max(0,available-viewport+12))
                         break
                     }
-                    guard let next = cache[key] else { if active == nil { schedule(key) }; return }
+                    guard let next = cache[key] else {
+                        // Use the already rendered portion now, even when the
+                        // entire sample would push past the warm cache.
+                        if crownOwnsScroll {
+                            let safe = min(pendingScroll,max(0,available-viewport))
+                            if safe > 0 {
+                                // available < required, so safe is strictly
+                                // inside the current tile.
+                                scrollY += safe
+                                pendingScroll -= safe
+                            }
+                        }
+                        if active == nil { schedule(key) }
+                        return
+                    }
                     available += height(next)
                     tail = next
                 }
@@ -94,12 +127,23 @@ final class ReadingSession: ObservableObject {
                 pendingScroll = y-h
                 scrollY = 0
                 present(next)
+                // Cross-chapter links can use an end-of-block sentinel instead
+                // of the resolved offset. Keep the bitmap under the return link.
+                if let back = next.previous { remember(current,at:back) }
             } else if y < 0 {
                 guard let key = current.previous else { pendingScroll = 0; scrollY = 0; return }
-                guard let previous = cache[key] else { if active == nil { schedule(key) }; return }
+                guard let previous = cache[key] else {
+                    if crownOwnsScroll && scrollY > 0 {
+                        pendingScroll = y
+                        scrollY = 0
+                    }
+                    if active == nil { schedule(key) }
+                    return
+                }
                 pendingScroll = y
                 scrollY = height(previous)
                 present(previous)
+                if let forward = previous.next { remember(current,at:forward) }
             } else {
                 pendingScroll = 0
                 scrollY = current.next == nil ? min(y,max(0,h-viewport+12)) : y
@@ -185,7 +229,14 @@ final class ReadingSession: ObservableObject {
             guard active == nil, let current = page else { return }
             var item = current
             var y = height(item)-scrollY
-            for _ in 0..<(book.format == .pdf ? 5 : 28) where y < viewport*2.6 {
+            for _ in 0..<(book.format == .pdf ? 5 : 28) {
+                // Once the visible area is ready, warm the reverse edge
+                // before spending another render on forward lookahead.
+                if y >= viewport, let back = current.previous, cache[back] == nil {
+                    schedule(back)
+                    return
+                }
+                if y >= viewport*2.6 { break }
                 guard let key = item.next else { break }
                 guard let next = cache[key] else { schedule(key); return }
                 y += height(next)
@@ -202,6 +253,28 @@ final class ReadingSession: ObservableObject {
         }
     }
 
+    private func remember(_ result: ReaderPage, at key: ReadingPosition) {
+        guard cache[key] == nil else { return }
+        cache[key] = result
+        order.append(key)
+        let limit = continuous ? (book.format == .pdf ? 7 : 32) : 6
+        if order.count > limit {
+            var keep = Set<ReadingPosition>()
+            if let current = page, continuous {
+                if let prev = current.previous { keep.insert(prev) }
+                var node: ReaderPage? = current
+                for _ in 0..<(limit-2) {
+                    guard let key = node?.next else { break }
+                    keep.insert(key)
+                    node = cache[key]
+                }
+            }
+            if let i = order.firstIndex(where:{ !keep.contains($0) }) {
+                cache.removeValue(forKey:order.remove(at:i))
+            }
+        }
+    }
+
     private func schedule(_ key: ReadingPosition) {
         guard active == nil, let worker = engine else { return }
         active = key
@@ -212,24 +285,7 @@ final class ReadingSession: ObservableObject {
                 guard let self, self.epoch == token, !self.stopped else { return }
                 self.active = nil
                 if self.continuous { self.objectWillChange.send() }
-                self.cache[key] = result
-                self.order.append(key)
-                let limit = self.continuous ? (self.book.format == .pdf ? 7 : 32) : 6
-                if self.order.count > limit {
-                    var keep = Set<ReadingPosition>()
-                    if let current = self.page, self.continuous {
-                        if let prev = current.previous { keep.insert(prev) }
-                        var node: ReaderPage? = current
-                        for _ in 0..<(limit-2) {
-                            guard let key = node?.next else { break }
-                            keep.insert(key)
-                            node = self.cache[key]
-                        }
-                    }
-                    if let i = self.order.firstIndex(where:{ !keep.contains($0) }) {
-                        self.cache.removeValue(forKey:self.order.remove(at:i))
-                    }
-                }
+                self.remember(result,at:key)
                 self.pump()
             }
         }
@@ -245,6 +301,17 @@ struct CrownPageGate {
     mutating func reset(at value: Double) {
         last = value.isFinite ? value : 0
         remainder = 0
+    }
+
+    /// Signed, unrounded screen fractions. Only the final drawing position
+    /// is pixel-aligned, so many subpixel ticks still move the text.
+    mutating func scrollScreens(to value: Double, enabled: Bool, travel: Double) -> CGFloat {
+        guard value.isFinite else { return 0 }
+        let delta = value - last
+        reset(at:value)
+        guard enabled, delta.isFinite else { return 0 }
+        let screens = delta / CrownTravel.valid(travel)
+        return screens.isFinite ? CGFloat(screens) : 0
     }
 
     mutating func update(to value: Double, enabled: Bool, travel: Double) -> Int {

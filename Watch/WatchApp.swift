@@ -128,6 +128,7 @@ struct ReaderView: View {
     @State private var dragBase: CGFloat?
     @State private var coast: Task<Void,Never>?
     @State private var lastTranslation: CGFloat = 0
+    @GestureState private var dragging = false
     @State private var lowerCorner = true
     @State private var animating = false
     @State private var launchTap = false
@@ -213,7 +214,7 @@ struct ReaderView: View {
             }
         }
         .frame(width:size.width,height:size.height)
-        .onChange(of:touchMode) { _,_ in resetTouch() }
+        .onChange(of:touchMode) { _,_ in resetTouch(); resetCrown() }
         .onChange(of:spec,initial:true) { _,value in
             resetTouch()
             session.layout(size:value.size,style:value.style,scale:value.scale,original:value.original,rounded:value.immersive,continuous:value.continuous)
@@ -234,6 +235,7 @@ struct ReaderView: View {
                     context.draw(Image(decorative:bitmap,scale:1,orientation:.up),in:rect)
                 }
             }.frame(width:area.width,height:area.height).clipped().accessibilityLabel(Text(current.label))
+                .transaction { $0.disablesAnimations = true; $0.animation = nil }
         } else if let current = session.page, let other = preview {
             PageMotion(current:current,other:other,mode:touchMode,direction:motionDirection,
                        fromBottom:lowerCorner,scale:scale,paper:book.format == .pdf ? .white : background,
@@ -314,6 +316,7 @@ struct ReaderView: View {
     }
 
     private func resetTouch() {
+        session.endCrownScroll()
         coast?.cancel()
         coast = nil
         lastTranslation = 0
@@ -395,6 +398,7 @@ struct ReaderView: View {
 
     private func swipe(_ area: CGSize) -> some Gesture {
         DragGesture(minimumDistance:9)
+            .updating($dragging) { _,active,_ in active = true }
             .onChanged { value in
                 guard !panel.blocksInput, phase == .active, !leaving, touchMode != .instant else { return }
                 let delta = value.translation
@@ -458,11 +462,25 @@ struct ReaderView: View {
             }
     }
 
+    private func resetCrown() {
+        crownGate.reset(at:crown)
+        session.endCrownScroll()
+    }
+
     private var crownInput: Binding<Double> {
         Binding(get: { crown }, set: { value in
+            guard value.isFinite else { return }
             crown = value
             let enabled = link.settings.crownPageTurn && focused && phase == .active
                 && !panel.blocksInput && !leaving && session.page != nil
+            if touchMode == .scroll {
+                let screens = crownGate.scrollScreens(to:value,enabled:enabled && !dragging,travel:crownTravel)
+                guard screens != 0 else { return }
+                // Interrupt touch inertia without resetting the page or its offset.
+                if let task = coast { task.cancel(); coast = nil }
+                session.scrollByCrown(screens:screens)
+                return
+            }
             let steps = crownGate.update(to:value,enabled:enabled,travel:crownTravel)
             if steps != 0 { resetTouch(); session.turnByCrown(steps) }
         })
@@ -485,13 +503,14 @@ struct ReaderView: View {
         GeometryReader { proxy in content(proxy.size) }
             .ignoresSafeArea(.container)
             .focusable(!panel.blocksInput).focused($focused)
-            .digitalCrownRotation(crownInput)
+            .digitalCrownRotation(crownInput,onIdle:{ session.endCrownScroll() })
             // The Crown draws its own indicator on the focused view, independently
             // of any ScrollView underneath. Apply this *after* binding rotation.
             .readerInputWithoutIndicators()
             .onAppear { crownGate.reset(at:crown); focused = true }
-            .onChange(of:crownTravel) { _,_ in crownGate.reset(at:crown) }
-            .onChange(of:focused) { _,_ in crownGate.reset(at:crown) }
+            .onChange(of:crownTravel) { _,_ in resetCrown() }
+            .onChange(of:link.settings.crownPageTurn) { _,_ in resetCrown() }
+            .onChange(of:focused) { _,_ in resetCrown() }
             .sheet(isPresented:$panel.isPresented,onDismiss:closeMenu) {
                 if panel.zooming, let frame = session.page, let image = frame.original {
                     ImageZoomView(image:image,label:frame.label)
@@ -706,6 +725,10 @@ private struct WatchControls: View {
         }
         if link.settings.crownPageTurn {
             Section("全局表冠行程") {
+                if link.settings.touchMode == .scroll {
+                    Text("转动表冠上下滚动，停转即停。缩短行程可加快滚动。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
                 Button { calibrating = true } label: {
                     VStack(alignment:.leading) {
                         Text("转动校准")

@@ -121,7 +121,7 @@ struct PhoneHome: View {
                         Picker("触屏翻页",selection:config.touchMode) {
                             ForEach(TouchMode.allCases) { Text($0.rawValue).tag($0) }
                         }
-                        Text("滚动时上下拖动，松手停在当前位置。其他模式左右滑动。轻点左右区域也可翻页，表冠和捏合始终即时翻页。")
+                        Text("纵向滚动时可上下拖动，也可转动表冠连续滚动。其他模式左右滑动，表冠逐屏翻页。捏合仍按屏翻页。")
                             .font(.footnote).foregroundStyle(.secondary)
                         Picker("捏合翻页",selection:config.pinchMode) {
                             ForEach(PinchMode.allCases) { Text($0.rawValue).tag($0) }
@@ -133,7 +133,7 @@ struct PhoneHome: View {
                         Toggle("表冠翻页", isOn: config.crownPageTurn)
                         if link.settings.crownPageTurn {
                             CrownEntry(travel:config.crownTravel)
-                            Text("每转过这段行程翻一屏，所有书共用。也可在手表书架的全局设置中转动校准。")
+                            Text("纵向滚动时，转过一半行程就移动半屏。行程越短，滚动越快。所有书共用，可在手表全局设置中校准。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                         Toggle("显示顶部进度", isOn: config.showProgress)

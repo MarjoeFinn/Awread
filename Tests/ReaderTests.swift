@@ -711,3 +711,114 @@ extension ReaderTests {
         XCTAssertNil(BookBatch.components("A\\..\\bad.txt"))
     }
 }
+
+extension ReaderTests {
+    func testCrownScrollUsesFractionalTravelAndReversesImmediately() {
+        var gate = CrownPageGate()
+        XCTAssertEqual(gate.scrollScreens(to:0.125,enabled:true,travel:8),1.0/64)
+        XCTAssertEqual(gate.scrollScreens(to:4,enabled:true,travel:8),31.0/64)
+        XCTAssertEqual(gate.scrollScreens(to:3.9375,enabled:true,travel:8),-1.0/128)
+        XCTAssertEqual(gate.scrollScreens(to:3.9375,enabled:true,travel:8),0)
+        XCTAssertEqual(gate.scrollScreens(to:-12.0625,enabled:true,travel:8),-2)
+    }
+
+    func testCrownScrollPreservesSubpixelMotionAndCalibration() {
+        for travel in [0.25,8.0,1809.43] {
+            var gate = CrownPageGate()
+            var sum: CGFloat = 0
+            for tick in 1...4096 {
+                let value = travel * Double(tick) / 4096
+                sum += gate.scrollScreens(to:value,enabled:true,travel:travel)
+            }
+            XCTAssertEqual(sum,1,accuracy:0.00001)
+            XCTAssertEqual(gate.scrollScreens(to:0,enabled:true,travel:travel),-1,accuracy:0.00001)
+        }
+    }
+
+    func testCrownScrollDoesNotCarryPageRemainderOrMenuTravel() {
+        var gate = CrownPageGate()
+        XCTAssertEqual(gate.update(to:7,enabled:true,travel:8),0)
+        XCTAssertEqual(gate.scrollScreens(to:8,enabled:true,travel:8),0.125)
+        XCTAssertEqual(gate.update(to:9,enabled:true,travel:8),0)
+        XCTAssertEqual(gate.scrollScreens(to:90,enabled:false,travel:8),0)
+        XCTAssertEqual(gate.scrollScreens(to:.nan,enabled:true,travel:8),0)
+        XCTAssertEqual(gate.scrollScreens(to:.infinity,enabled:true,travel:8),0)
+        XCTAssertEqual(gate.scrollScreens(to:89,enabled:true,travel:8),-0.125)
+        gate.reset(at:89)
+        XCTAssertEqual(gate.update(to:81,enabled:true,travel:8),-1)
+    }
+
+    @MainActor
+    func testCrownScrollFromTouchAcrossWarmChaptersAndBack() async throws {
+        let chapters = (0..<48).map { BookChapter(title:String($0),text:"短文") }
+        let book = Book(title:"表冠双向滚动",chapters:chapters)
+        let session = ReadingSession(book:book)
+        defer {
+            session.stop()
+            UserDefaults.standard.removeObject(forKey:"reading.position." + book.id.uuidString)
+        }
+        session.layout(size:CGSize(width:175,height:180),style:ReaderSettings(),scale:2,
+                       original:false,rounded:true,continuous:true)
+        for _ in 0..<500 {
+            let height = session.visiblePages().reduce(CGFloat(0)) { $0 + $1.height }
+            if height >= 180 { break }
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        // Take over a partially scrolled page. Forward rendering may still be in flight.
+        session.scroll(by:3)
+        session.scrollByCrown(screens:0.5)
+        for _ in 0..<500 {
+            let start = session.page?.position.chapter ?? 0
+            let h = session.visiblePages().first?.height ?? 0
+            if abs(CGFloat(start)*h + session.scrollY - 93) < 0.01 { break }
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        let first = try XCTUnwrap(session.visiblePages().first)
+        XCTAssertGreaterThan(first.page.position.chapter,0)
+        XCTAssertEqual(CGFloat(first.page.position.chapter)*first.height + session.scrollY,93,accuracy:0.01)
+        session.endCrownScroll()
+        session.scrollByCrown(screens:-0.5)
+        XCTAssertEqual(session.page?.position.chapter,0)
+        XCTAssertEqual(session.scrollY,3,accuracy:0.01)
+        session.scrollByCrown(screens:-1)
+        XCTAssertEqual(session.scrollY,0)
+        session.scrollByCrown(screens:1.0/180)
+        XCTAssertEqual(session.scrollY,1,accuracy:0.01)
+    }
+}
+
+extension ReaderTests {
+    @MainActor
+    func testCrownReversalDropsPendingMotionBeforeNextRender() async throws {
+        let chapters = (0..<60).map { BookChapter(title:String($0),text:"短文") }
+        let book = Book(title:"切片等待",chapters:chapters)
+        let session = ReadingSession(book:book)
+        defer {
+            session.stop()
+            UserDefaults.standard.removeObject(forKey:"reading.position." + book.id.uuidString)
+        }
+        session.layout(size:CGSize(width:175,height:180),style:ReaderSettings(),scale:2,
+                       original:false,continuous:true)
+        for _ in 0..<500 {
+            if session.visiblePages().reduce(CGFloat(0),{ $0 + $1.height }) >= 180 { break }
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        let height = try XCTUnwrap(session.visiblePages().first).height
+        // All chapters are identical. Request more than the 2.6-screen prefetch
+        // window, then reverse before the main actor can receive another bitmap.
+        session.scrollByCrown(screens:4)
+        let before = try XCTUnwrap(session.page).position.chapter
+        let position = CGFloat(before)*height + session.scrollY
+        XCTAssertLessThan(position,720)
+        session.scrollByCrown(screens:-0.025)
+        let after = try XCTUnwrap(session.page).position.chapter
+        XCTAssertEqual(CGFloat(after)*height + session.scrollY,max(0,position-4.5),accuracy:0.01)
+        session.scrollByCrown(screens:4)
+        session.endCrownScroll()
+        let parked = session.page?.position
+        let y = session.scrollY
+        try await Task.sleep(nanoseconds:120_000_000)
+        XCTAssertEqual(session.page?.position,parked)
+        XCTAssertEqual(session.scrollY,y,accuracy:0.01)
+    }
+}
